@@ -104,7 +104,8 @@ renommage et fusion de tags dans tout le vault, commandes CLI `props`, `prop`, `
 **Fait** : CI GitHub Actions (Linux, macOS, Windows) ; modes Live Preview / Source / Lecture
 fidèles ; navigation par titres (styles « Sommaire flottant » et « Loupe ») ; lecteur PDF
 (`hayro`, onglets et embeds) ; sauvegarde Git locale (commit automatique, `.gitignore`,
-historique et restauration par note).
+historique et restauration par note) ; contrôle de source Git (arbre des fichiers modifiés,
+graphe des commits, fetch / pull / push vers un dépôt distant optionnel).
 
 **Feuille de route** (par ordre de priorité) :
 
@@ -114,7 +115,7 @@ historique et restauration par note).
 | Canvas | Tableau blanc de cartes, notes, images et liens (format `.canvas` / JSON Canvas) |
 | Citations | Import BibTeX / Zotero, autocomplétion `[@clé]`, note de lecture par article |
 | PDF (suite) | Sélection et recherche de texte, embeds en Live Preview, annotations |
-| Git (suite) | Remote optionnel (push / pull) pour synchroniser entre machines |
+| Git (suite) | Résolution des conflits dans l'app, pull / push automatiques, commit d'une sélection de fichiers |
 
 ## 6. Vault d'exemple
 

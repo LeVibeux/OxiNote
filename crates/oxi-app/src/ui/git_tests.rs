@@ -330,3 +330,103 @@ fn status_bar_git_item_does_not_overlap_and_is_hidden_without_a_repo() {
         }
     }
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .status()
+        .expect("run git")
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn source_control_panel_shows_changes_and_pushes_them() {
+    if !git_available() {
+        eprintln!("git absent: test ignoré");
+        return;
+    }
+    let dir = vault_dir();
+    let remote = tempfile::tempdir().expect("tempdir");
+    git(remote.path(), &["init", "-q", "--bare"]);
+    git_backup::init_repo(dir.path()).expect("init");
+    let url = remote.path().to_string_lossy().into_owned();
+    crate::git_sync::add_remote(dir.path(), &url).expect("remote");
+    crate::git_sync::push(dir.path()).expect("first push");
+    std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+    std::fs::write(dir.path().join("sub/new.md"), "new\n").expect("write");
+    std::fs::write(dir.path().join("a.md"), "# A\nv2\n").expect("write");
+
+    let mut app = app_on(dir.path());
+    let ctx = egui::Context::default();
+    app.state.as_mut().expect("vault").git_open_source_control();
+    let texts = wait_for(&mut app, &ctx, "snapshot", |s| s.git.sync.snap.is_some());
+    for t in [
+        "Modifications (2)",
+        "a.md",
+        "sub",
+        "new.md",
+        "Initial backup",
+    ] {
+        assert!(find(&texts, t).is_some(), "{t} in {texts:?}");
+    }
+    assert!(find(&texts, "À envoyer").is_none(), "{texts:?}");
+
+    // Commit with the typed message: it becomes a commit to push.
+    app.state.as_mut().expect("vault").git.sync.message = "mon message".into();
+    let button = find(&texts, "Commit").expect("commit button");
+    click_at(&mut app, &ctx, button.center());
+    let texts = wait_for(&mut app, &ctx, "commit", |s| {
+        s.git
+            .sync
+            .snap
+            .as_ref()
+            .is_some_and(|s| s.outgoing.len() == 1)
+    });
+    assert!(find(&texts, "mon message").is_some(), "{texts:?}");
+    assert!(find(&texts, "À envoyer (1 commit(s))").is_some());
+    assert!(
+        app.state
+            .as_ref()
+            .expect("vault")
+            .git
+            .sync
+            .message
+            .is_empty()
+    );
+
+    // Unfold it: its files are listed; one of them opens with its diff.
+    let s = app.state.as_mut().expect("vault");
+    let commit = s.git.sync.snap.as_ref().expect("snapshot").commits[0].clone();
+    s.git_toggle_commit(&commit);
+    wait_for(
+        &mut app,
+        &ctx,
+        "files of the commit",
+        |s| matches!(s.git.sync.files.get(&commit.sha), Some(Some(f)) if f.len() == 2),
+    );
+    let s = app.state.as_mut().expect("vault");
+    let file = s.git.sync.files[&commit.sha].as_ref().expect("files")[0].clone();
+    s.git_open_file(&file, true, Some(&commit.sha));
+    let texts = wait_for(&mut app, &ctx, "diff of the file", |s| {
+        s.git.history.version.is_some()
+    });
+    assert!(find(&texts, "+ v2").is_some(), "{texts:?}");
+    assert!(find(&texts, "- v1").is_some(), "{texts:?}");
+
+    let s = app.state.as_mut().expect("vault");
+    s.git_sync(crate::git_sync::SyncOp::Push);
+    wait_for(&mut app, &ctx, "push", |s| {
+        s.git.sync.op.is_none()
+            && s.git
+                .sync
+                .snap
+                .as_ref()
+                .is_some_and(|s| s.outgoing.is_empty())
+    });
+    assert_eq!(app.state.as_ref().expect("vault").git.sync.error, None);
+}

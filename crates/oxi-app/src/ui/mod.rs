@@ -10,6 +10,7 @@ mod editor;
 mod explorer_ui;
 #[cfg(test)]
 mod git_tests;
+mod git_tree;
 mod git_ui;
 mod graph;
 mod groups;

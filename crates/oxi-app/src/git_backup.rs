@@ -1,5 +1,5 @@
-//! Local Git backup of the vault (like the "Obsidian Git" plugin, without a
-//! remote).
+//! Local Git backup of the vault (like the "Obsidian Git" plugin). The commit
+//! graph and the exchanges with a remote are in [`crate::git_sync`].
 //!
 //! Everything goes through the system `git` binary, run as a sub-process
 //! (`git -C <vault> ...`) on a background thread; results come back through
@@ -129,19 +129,19 @@ impl std::fmt::Display for GitError {
     }
 }
 
-struct Out {
-    ok: bool,
+pub(crate) struct Out {
+    pub ok: bool,
     code: Option<i32>,
     stdout: Vec<u8>,
-    stderr: String,
+    pub stderr: String,
 }
 
 impl Out {
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
     /// Best message for an error: stderr, else stdout.
-    fn message(&self) -> String {
+    pub fn message(&self) -> String {
         let e = self.stderr.trim();
         if e.is_empty() {
             self.text().trim().to_string()
@@ -152,7 +152,12 @@ impl Out {
 }
 
 /// Run `git -C dir [-c cfg]... args`, optionally feeding `stdin`.
-fn run(dir: &Path, cfg: &[String], args: &[&str], stdin: Option<Vec<u8>>) -> Result<Out, GitError> {
+pub(crate) fn run(
+    dir: &Path,
+    cfg: &[String],
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+) -> Result<Out, GitError> {
     let mut cmd = Command::new("git");
     // `check-ignore` does not accept pathspec magic.
     if args.first() != Some(&"check-ignore") {
@@ -210,7 +215,7 @@ fn run(dir: &Path, cfg: &[String], args: &[&str], stdin: Option<Vec<u8>>) -> Res
 }
 
 /// Like [`run`], failing on a non-zero exit status.
-fn run_ok(dir: &Path, cfg: &[String], args: &[&str]) -> Result<Out, GitError> {
+pub(crate) fn run_ok(dir: &Path, cfg: &[String], args: &[&str]) -> Result<Out, GitError> {
     let out = run(dir, cfg, args, None)?;
     if out.ok {
         Ok(out)
@@ -295,7 +300,7 @@ fn lock_exists(vault: &Path) -> bool {
 }
 
 /// `-c user.name=... -c user.email=...` when the git config has no identity.
-fn identity_cfg(vault: &Path) -> Vec<String> {
+pub(crate) fn identity_cfg(vault: &Path) -> Vec<String> {
     let has = |key: &str| {
         run(vault, &[], &["config", key], None)
             .map(|o| o.ok && !o.text().trim().is_empty())
@@ -860,9 +865,13 @@ pub struct History {
     pub diff: Option<(u64, Vec<DiffLine>)>,
     stamp: u64,
     asked: Option<(NotePath, u64)>,
+    /// Commit to select once the history of this note is loaded.
+    wanted: Option<(NotePath, String)>,
 }
 
-enum Msg {
+pub(crate) enum Msg {
+    /// Source control panel.
+    Sync(crate::git_sync::SyncMsg),
     Detected {
         version: Result<String, GitError>,
         repo: Result<Option<RepoInfo>, GitError>,
@@ -927,6 +936,7 @@ pub struct GitService {
     pub scroll_gitignore: bool,
     pub history: History,
     pub confirm: Option<GitConfirm>,
+    pub sync: crate::git_sync::SyncState,
     next_status: f64,
     next_backup: f64,
     tx: Sender<Msg>,
@@ -962,6 +972,7 @@ impl Default for GitService {
             scroll_gitignore: false,
             history: History::default(),
             confirm: None,
+            sync: crate::git_sync::SyncState::default(),
             next_status: 0.0,
             next_backup: 0.0,
             tx,
@@ -971,7 +982,7 @@ impl Default for GitService {
 }
 
 impl GitService {
-    fn spawn(&mut self, job: impl FnOnce() -> Msg + Send + 'static) {
+    pub(crate) fn spawn(&mut self, job: impl FnOnce() -> Msg + Send + 'static) {
         self.running += 1;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -988,9 +999,34 @@ impl GitService {
         self.avail == Availability::Ready && self.repo.is_some()
     }
 
+    /// A commit or an exchange with the remote is running.
+    pub fn is_busy(&self) -> bool {
+        self.backup_running || self.sync.op.is_some()
+    }
+
     /// Forget cached results (after a commit, a restore...).
-    fn touch(&mut self) {
+    pub(crate) fn touch(&mut self) {
         self.history.stamp += 1;
+    }
+
+    /// Changes whenever cached results are outdated.
+    pub(crate) fn stamp(&self) -> u64 {
+        self.history.stamp
+    }
+
+    /// Count the changes again as soon as possible.
+    pub(crate) fn refresh_status(&mut self, now: f64) {
+        self.next_status = now;
+    }
+
+    /// Message of a commit asked by the user: what they typed in the source
+    /// control panel, else the template of the settings.
+    pub(crate) fn commit_template(&self) -> String {
+        if self.sync.message.trim().is_empty() {
+            self.settings.message_template.clone()
+        } else {
+            self.sync.message.trim().to_string()
+        }
     }
 }
 
@@ -1070,7 +1106,7 @@ impl AppState {
             }
         }
         self.git_refresh_ignored(&root);
-        if self.git.backup_running {
+        if self.git.is_busy() {
             return;
         }
         if self.git.settings.auto_backup && now >= self.git.next_backup {
@@ -1110,7 +1146,11 @@ impl AppState {
         self.save_all();
         self.git.backup_running = true;
         let (root, info) = (root.to_path_buf(), info.clone());
-        let template = self.git.settings.message_template.clone();
+        let template = if manual {
+            self.git.commit_template()
+        } else {
+            self.git.settings.message_template.clone()
+        };
         self.git.spawn(move || Msg::BackedUp {
             manual,
             result: backup(&root, &info, &template),
@@ -1130,8 +1170,8 @@ impl AppState {
             self.error(GitError::Missing.to_string());
             return;
         }
-        if self.git.backup_running {
-            self.info("Une sauvegarde est déjà en cours.");
+        if self.git.is_busy() {
+            self.info("Une opération Git est déjà en cours.");
             return;
         }
         self.git_start_backup(true, &root, &info);
@@ -1190,6 +1230,7 @@ impl AppState {
     fn git_handle(&mut self, msg: Msg) {
         let now = self.now;
         match msg {
+            Msg::Sync(m) => self.git_handle_sync(m),
             Msg::Detected {
                 version,
                 repo,
@@ -1266,6 +1307,7 @@ impl AppState {
                         self.git.last_commit = Some(unix_now());
                         self.git.touch();
                         if manual {
+                            self.git.sync.message.clear();
                             self.info(format!(
                                 "Sauvegarde Git {sha} : {files} modification(s) ({message})"
                             ));
@@ -1315,7 +1357,12 @@ impl AppState {
                         self.git.history.version = None;
                         self.git.history.diff = None;
                         if !self.git.history.entries.is_empty() {
-                            self.git_select_commit(0);
+                            let h = &mut self.git.history;
+                            let wanted = h.wanted.take().filter(|w| w.0 == path);
+                            let index = wanted
+                                .and_then(|(_, sha)| h.entries.iter().position(|c| c.sha == sha))
+                                .unwrap_or(0);
+                            self.git_select_commit(index);
                         }
                     }
                     Err(e) => self.git.history.error = Some(e.to_string()),
@@ -1512,6 +1559,23 @@ impl AppState {
                 "Le vault n'est pas un dépôt Git : initialise-le dans Réglages > Sauvegarde (Git).",
             );
         }
+    }
+
+    /// Show in the history of `path` what commit `sha` changed, or else the
+    /// changes since the last commit.
+    pub(crate) fn git_show_version(&mut self, path: &NotePath, sha: Option<&str>) {
+        let stamp = self.git.stamp();
+        let h = &mut self.git.history;
+        h.against_previous = sha.is_some();
+        let loaded = !h.loading && h.asked.as_ref() == Some(&(path.clone(), stamp));
+        if !loaded {
+            h.wanted = sha.map(|s| (path.clone(), s.to_string()));
+            return;
+        }
+        let index = sha
+            .and_then(|s| h.entries.iter().position(|c| c.sha == s))
+            .unwrap_or(0);
+        self.git_select_commit(index);
     }
 
     /// Confirmed: replace the buffer of `path` by an old version, whatever

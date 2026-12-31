@@ -36,7 +36,7 @@ pub fn apply(state: &mut AppState, action: GitAction) {
     }
 }
 
-fn green(ui: &egui::Ui) -> Color32 {
+pub(super) fn green(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(0x4c, 0xc3, 0x71)
     } else {
@@ -44,7 +44,7 @@ fn green(ui: &egui::Ui) -> Color32 {
     }
 }
 
-fn red(ui: &egui::Ui) -> Color32 {
+pub(super) fn red(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(0xf0, 0x6c, 0x76)
     } else {
@@ -52,7 +52,7 @@ fn red(ui: &egui::Ui) -> Color32 {
     }
 }
 
-fn warning_color() -> Color32 {
+pub(super) fn warning_color() -> Color32 {
     Color32::from_rgb(0xe0, 0x9a, 0x2b)
 }
 
@@ -97,7 +97,7 @@ pub fn settings_page(ui: &mut egui::Ui, state: &mut AppState) {
         ui.label(
             RichText::new(
                 "Ce vault n'est pas encore un dépôt Git. L'initialisation crée un dépôt local \
-                 (sans serveur distant), un .gitignore adapté à Obsidian et un premier commit.",
+                 (un dépôt distant peut être ajouté ensuite), un .gitignore adapté à Obsidian et un premier commit.",
             )
             .color(pal.muted),
         );

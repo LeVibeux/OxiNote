@@ -77,6 +77,14 @@ pub fn left_sidebar(
         ) {
             state.settings.left_pane = LeftPane::Properties;
         }
+        if pane_tab(
+            ui,
+            cur == LeftPane::Git,
+            super::git_ui::GIT_BRANCH,
+            "Contrôle de source (Git)",
+        ) {
+            state.settings.left_pane = LeftPane::Git;
+        }
     });
     ui.separator();
     match state.settings.left_pane {
@@ -85,6 +93,7 @@ pub fn left_sidebar(
         LeftPane::Tags => super::tags_view::tags_pane(ui, state, actions),
         LeftPane::Properties => super::properties_view::all_properties_pane(ui, state, actions),
         LeftPane::Bookmarks => super::explorer_ui::bookmarks_pane(ui, state, actions),
+        LeftPane::Git => super::git_tree::source_control_pane(ui, state),
     }
 }
 
