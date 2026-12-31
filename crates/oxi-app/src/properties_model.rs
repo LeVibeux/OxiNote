@@ -524,6 +524,11 @@ impl AppState {
             }
             new
         } else {
+            let gate = self.git.gate.clone();
+            let Ok(_files) = gate.try_lock() else {
+                self.info(crate::git_sync::BUSY);
+                return Ok(false);
+            };
             let source = self.vault.read_to_string(path)?;
             let new = edit(&source)?;
             if new == source {

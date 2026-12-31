@@ -817,6 +817,11 @@ pub fn edit_note(
         state.buffer_edited(path);
         return true;
     }
+    let gate = state.git.gate.clone();
+    let Ok(_files) = gate.try_lock() else {
+        state.info(crate::git_sync::BUSY);
+        return false;
+    };
     let Ok(old) = state.vault.read_to_string(path) else {
         return false;
     };

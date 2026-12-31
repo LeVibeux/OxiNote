@@ -475,3 +475,87 @@ fn closing_the_app_prevents_a_later_merge() {
     assert_eq!(text, "# A\nlast words\n");
     assert!(*s.git.gate.lock().expect("gate"));
 }
+
+/// Contents of the notes written beside `a.md` when the app closed.
+fn conflict_copies(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.to_string_lossy().contains("a (conflit "))
+        .map(|p| std::fs::read_to_string(p).expect("read"))
+        .collect()
+}
+
+#[test]
+fn closing_never_loses_typed_text() {
+    // How the file changed: before the watcher says so, with the conflict
+    // already shown, with its tab closed, to something that is not text.
+    for case in ["unseen", "shown", "closed tab", "binary"] {
+        let dir = vault_dir();
+        let mut app = app_on(dir.path());
+        let a = oxi_core::NotePath::new("a.md").expect("path");
+        let s = app.state.as_mut().expect("vault");
+        s.open(&a, OpenIn::CurrentTab);
+        s.buffers.get_mut(&a).expect("buffer").text = "# A\ntyped\n".into();
+        s.buffer_edited(&a);
+        let external: &[u8] = if case == "binary" {
+            b"caf\xe9\n"
+        } else {
+            b"external\n"
+        };
+        std::fs::write(dir.path().join("a.md"), external).expect("write");
+        if case == "shown" || case == "closed tab" {
+            assert!(!s.save(&a), "{case}: refused");
+            assert!(s.buffers[&a].conflict.is_some());
+        }
+        if case == "closed tab" {
+            let i = s
+                .tabs
+                .iter()
+                .position(|t| t.note().is_some_and(|n| n.path == a))
+                .expect("tab");
+            s.close_tab(i);
+        }
+        s.shutdown();
+        let disk = std::fs::read(dir.path().join("a.md")).expect("read");
+        assert_eq!(disk, external, "{case}");
+        assert_eq!(conflict_copies(dir.path()), ["# A\ntyped\n"], "{case}");
+    }
+}
+
+#[test]
+fn closing_without_a_conflict_writes_no_copy() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    s.buffers.get_mut(&a).expect("buffer").text = "# A\ntyped\n".into();
+    s.shutdown();
+    assert!(conflict_copies(dir.path()).is_empty());
+}
+
+#[test]
+fn closing_during_a_merge_keeps_both_texts() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    s.buffers.get_mut(&a).expect("buffer").text = "# A\ntyped\n".into();
+    let gate = s.git.gate.clone();
+    let file = dir.path().join("a.md");
+    let (ready, started) = std::sync::mpsc::channel();
+    let merge = std::thread::spawn(move || {
+        let _files = gate.lock().expect("gate");
+        ready.send(()).expect("send");
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(file, "received\n").expect("write");
+    });
+    started.recv().expect("merge started");
+    s.shutdown();
+    merge.join().expect("merge");
+    let disk = std::fs::read_to_string(dir.path().join("a.md")).expect("read");
+    assert_eq!(disk, "received\n");
+    assert_eq!(conflict_copies(dir.path()), ["# A\ntyped\n"]);
+}

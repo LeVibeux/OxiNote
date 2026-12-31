@@ -254,26 +254,34 @@ pub(crate) fn run_limited(
     })
 }
 
-/// Stop a command and its children; gently first, so that git removes its
-/// lock files.
+/// Stop a command and its children; gently first (except on Windows), so
+/// that git removes its lock files.
 fn stop(child: &mut Child) {
-    let mut kill = if cfg!(windows) {
-        let mut c = Command::new("taskkill");
-        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
-        c
-    } else {
-        let mut c = Command::new("kill");
-        c.args(["-TERM", "--", &format!("-{}", child.id())]);
-        c
+    let id = child.id();
+    let kill = |signal: &str| {
+        let mut kill = if cfg!(windows) {
+            let mut c = Command::new("taskkill");
+            c.args(["/T", "/F", "/PID", &id.to_string()]);
+            c
+        } else {
+            let mut c = Command::new("kill");
+            c.args([signal, "--", &format!("-{id}")]);
+            c
+        };
+        kill.stdout(Stdio::null()).stderr(Stdio::null());
+        hide_console(&mut kill);
+        let _ = kill.status();
     };
-    kill.stdout(Stdio::null()).stderr(Stdio::null());
-    hide_console(&mut kill);
-    let _ = kill.status();
+    kill("-TERM");
     for _ in 0..40 {
         if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if !cfg!(windows) {
+        // Helpers that ignored the first signal.
+        kill("-KILL");
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -442,6 +450,8 @@ pub(crate) fn unfinished(vault: &Path) -> Result<Option<String>, GitError> {
         ("MERGE_HEAD", "Une fusion"),
         ("CHERRY_PICK_HEAD", "Un cherry-pick"),
         ("REVERT_HEAD", "Un revert"),
+        // Between two commits of a series.
+        ("sequencer", "Un cherry-pick"),
         ("rebase-merge", "Un rebase"),
         ("rebase-apply", "Un rebase"),
     ];
@@ -1357,7 +1367,7 @@ impl AppState {
         }
     }
 
-    fn git_poll(&mut self) {
+    pub(crate) fn git_poll(&mut self) {
         while let Ok(msg) = self.git.rx.try_recv() {
             self.git.running = self.git.running.saturating_sub(1);
             self.git_handle(msg);

@@ -6,6 +6,7 @@
 //! tests.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use oxi_core::{Heading, NotePath, ParsedNote, VaultEvent, VaultRead};
 use oxi_index::{ResolvedLink, SearchResult};
@@ -217,6 +218,9 @@ pub struct AppState {
     /// Checks and installs of new releases (see `update`).
     pub updates: crate::update::UpdateService,
 }
+
+/// Longest wait for git when the app closes.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 impl AppState {
     pub fn new(
@@ -563,8 +567,12 @@ impl AppState {
             })
             .map(|(p, _)| p.clone())
             .collect();
-        for p in due {
-            self.save(&p);
+        // While a git merge rewrites the vault, they stay due.
+        let gate = self.git.gate.clone();
+        if let Ok(_files) = gate.try_lock() {
+            for p in due {
+                self.write_buffer(&p);
+            }
         }
         self.toasts.retain(|t| now - t.created < 5.0);
         self.git_tick();
@@ -587,11 +595,13 @@ impl AppState {
     pub fn save(&mut self, path: &NotePath) -> bool {
         let gate = self.git.gate.clone();
         let Ok(_files) = gate.try_lock() else {
+            self.info(crate::git_sync::BUSY);
             return false;
         };
         self.write_buffer(path)
     }
 
+    /// [`Self::save`] for a caller that holds the gate.
     fn write_buffer(&mut self, path: &NotePath) -> bool {
         let Some(b) = self.buffers.get(path) else {
             return true;
@@ -601,13 +611,19 @@ impl AppState {
         }
         // The watcher may not have told yet: never write over a version of
         // the file that the user has not seen.
-        if let Ok(disk) = self.vault.read_to_string(path)
-            && disk != b.saved
-        {
-            self.on_disk_change(path);
-            if self.buffers.get(path).is_some_and(|b| b.conflict.is_some()) {
+        match self.vault.read_to_string(path) {
+            Ok(disk) if disk != b.saved => {
+                self.on_disk_change(path);
+                if self.buffers.get(path).is_some_and(|b| b.conflict.is_some()) {
+                    return false;
+                }
+            }
+            // Not text any more: it was replaced by something else.
+            Err(e) if self.vault.exists(path) => {
+                self.save_failed(path, &e.to_string());
                 return false;
             }
+            _ => {}
         }
         let Some(b) = self.buffers.get(path) else {
             return true;
@@ -625,14 +641,51 @@ impl AppState {
                 true
             }
             Err(e) => {
-                let retry = self.now + 5.0;
-                if let Some(b) = self.buffers.get_mut(path) {
-                    b.last_edit = Some(retry);
-                }
-                self.error(format!("Cannot save {path}: {e}"));
+                self.save_failed(path, &e.to_string());
                 false
             }
         }
+    }
+
+    fn save_failed(&mut self, path: &NotePath, why: &str) {
+        let retry = self.now + 5.0;
+        if let Some(b) = self.buffers.get_mut(path) {
+            b.last_edit = Some(retry);
+        }
+        self.error(format!("Cannot save {path}: {why}"));
+    }
+
+    /// Last resort when the app closes: write what could not be saved in
+    /// `path` to a new note beside it.
+    fn keep_copy(&mut self, path: &NotePath) {
+        let Some(b) = self.buffers.get(path).filter(|b| b.is_dirty()) else {
+            return;
+        };
+        if self.vault.read_to_string(path).is_ok_and(|d| d == b.text) {
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H%M");
+        let ext = path.extension();
+        for n in 1..1000 {
+            let again = if n == 1 {
+                String::new()
+            } else {
+                format!(" {n}")
+            };
+            let name = format!("{} (conflit {stamp}{again}).{ext}", path.stem());
+            let Ok(copy) = path.with_file_name(&name) else {
+                break;
+            };
+            if self.vault.exists(&copy) {
+                continue;
+            }
+            match self.vault.write(&copy, &b.text) {
+                Ok(()) => return,
+                Err(e) => eprintln!("cannot write {copy}: {e}"),
+            }
+            break;
+        }
+        eprintln!("unsaved text of {path} is lost");
     }
 
     pub fn save_all(&mut self) -> bool {
@@ -1279,16 +1332,34 @@ impl AppState {
 
     /// Called before the app exits.
     pub fn shutdown(&mut self) {
-        // Wait for a merge in progress (a local, short step) and let no
-        // other one start: it would be killed half-way.
+        // Stop an exchange with the remote, but let a merge finish: it is
+        // short, and would be left half-way.
+        self.git_cancel();
+        let deadline = Instant::now() + CLOSE_WAIT;
         let gate = self.git.gate.clone();
-        let mut closed = crate::git_sync::lock(&gate);
-        *closed = true;
+        while self.git.sync.op.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            self.git_poll();
+        }
+        let mut files = gate.try_lock().ok();
+        while files.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            files = gate.try_lock().ok();
+        }
+        // No other merge may start.
+        if let Some(closed) = &mut files {
+            **closed = true;
+        }
         let open: Vec<NotePath> = self.buffers.keys().cloned().collect();
         for p in open {
-            self.write_buffer(&p);
+            if files.is_some() {
+                self.write_buffer(&p);
+            }
+            self.keep_copy(&p);
         }
-        self.git_backup_on_exit();
+        if files.is_some() {
+            self.git_backup_on_exit();
+        }
         self.save_workspace();
     }
 }

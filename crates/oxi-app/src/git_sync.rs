@@ -31,8 +31,11 @@ const REMOTE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Larger files are not compared.
 const MAX_DIFF_BYTES: usize = 1_000_000;
 
-/// Lock held by whoever writes the files of the vault: the editor when it
-/// saves, a pull when it merges. The value is true once the vault is closed.
+/// Shown when a note cannot be written because a pull is merging.
+pub(crate) const BUSY: &str = "Un pull est en cours : réessaie dans un instant.";
+
+/// Lock held while a pull merges, and by the editor when it changes the text
+/// of a note on disk. The value is true once the vault is closed.
 pub(crate) type Gate = Arc<Mutex<bool>>;
 
 pub(crate) fn lock(gate: &Gate) -> MutexGuard<'_, bool> {
@@ -769,19 +772,37 @@ fn refuse_if_unfinished(vault: &Path) -> Result<(), GitError> {
 pub fn fetch(vault: &Path, ctl: &Control) -> Result<usize, GitError> {
     let (remote, name) = require_remote(vault)?;
     run_remote(vault, &["fetch", "-q", &name], ctl)?;
-    let mut now = remote_of(vault)?;
-    if now.tracking.is_none() {
-        // The branch is new on the remote's side of things, or this clone
-        // does not follow it (`--single-branch`): ask for it by name.
-        let b = &remote.remote_branch;
-        let spec = format!("+refs/heads/{b}:refs/remotes/{name}/{b}");
-        match run_remote(vault, &["fetch", "-q", &name, &spec], ctl) {
-            Err(GitError::Failed(m)) if m.contains("couldn't find remote ref") => return Ok(0),
-            other => other.map(|_| ())?,
-        }
-        now = remote_of(vault)?;
+    if !follows(vault, &name, &remote.remote_branch) {
+        fetch_branch(vault, &name, &remote.remote_branch, ctl)?;
     }
-    Ok(incoming(vault, &now)?.len())
+    Ok(incoming(vault, &remote_of(vault)?)?.len())
+}
+
+/// Does a plain fetch update this branch? Not in a clone made with
+/// `--single-branch` for another one.
+fn follows(vault: &Path, name: &str, branch: &str) -> bool {
+    let key = format!("remote.{name}.fetch");
+    let Ok(specs) = run(vault, &[], &["config", "--get-all", &key], None) else {
+        return false;
+    };
+    let to = format!("refs/remotes/{name}/");
+    specs.text().lines().any(|spec| {
+        spec.trim_start_matches('+')
+            .split_once(':')
+            .is_some_and(|(from, dst)| {
+                (from == "refs/heads/*" && dst == format!("{to}*"))
+                    || (from == format!("refs/heads/{branch}") && dst == format!("{to}{branch}"))
+            })
+    })
+}
+
+/// Fetch one branch by name; it may not exist on the remote yet.
+fn fetch_branch(vault: &Path, name: &str, branch: &str, ctl: &Control) -> Result<(), GitError> {
+    let spec = format!("+refs/heads/{branch}:refs/remotes/{name}/{branch}");
+    match run_remote(vault, &["fetch", "-q", name, &spec], ctl) {
+        Err(GitError::Failed(m)) if m.contains("couldn't find remote ref") => Ok(()),
+        other => other.map(|_| ()),
+    }
 }
 
 /// Fetch, then merge the remote branch. Returns the number of commits
@@ -874,6 +895,22 @@ fn try_merge(vault: &Path, tracking: &str) -> Result<Option<String>, GitError> {
     }
 }
 
+/// Is every file of this folder removed by the merge?
+fn folder_goes(dir: &Path, path: &str, makes_room: &impl Fn(&str) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        let below = format!("{path}/{}", e.file_name().to_string_lossy());
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            folder_goes(&e.path(), &below, makes_room)
+        } else {
+            makes_room(&below)
+        }
+    })
+}
+
 /// Git replaces ignored files without a word when a merge brings a file of
 /// the same name, and they are in no commit: refuse instead.
 fn refuse_overwrites(vault: &Path, tracking: &str, merged: Option<&str>) -> Result<(), GitError> {
@@ -902,20 +939,32 @@ fn refuse_overwrites(vault: &Path, tracking: &str, merged: Option<&str>) -> Resu
         }
         parse_name_status(&out.text(), "")
     };
-    // Files that make room (also `Note.md` for `note.md`, the same file on
-    // Windows and macOS).
-    let gone: HashSet<String> = changes
+    let top = toplevel(vault)?;
+    // Files that the merge removes, by lowercase path.
+    let gone: HashMap<String, &str> = changes
         .iter()
         .filter(|c| c.kind == ChangeKind::Deleted)
-        .map(|c| c.repo_path.to_lowercase())
+        .map(|c| (c.repo_path.to_lowercase(), c.repo_path.as_str()))
         .collect();
-    let top = toplevel(vault)?;
+    let removed: HashSet<&str> = gone.values().copied().collect();
+    let makes_room = |path: &str| -> bool {
+        // `Note.md` renamed to `note.md`: the same file on Windows and macOS,
+        // maybe two files elsewhere.
+        removed.contains(path)
+            || gone.get(&path.to_lowercase()).is_some_and(|old| {
+                let real = |p: &str| std::fs::canonicalize(top.join(p)).ok();
+                real(old).is_some() && real(old) == real(path)
+            })
+    };
     let in_the_way = |path: &str| -> bool {
-        if gone.contains(&path.to_lowercase()) {
+        if makes_room(path) {
             return false;
         }
         let file = top.join(path);
-        if std::fs::symlink_metadata(&file).is_ok() {
+        if let Ok(meta) = std::fs::symlink_metadata(&file) {
+            if meta.is_dir() {
+                return !folder_goes(&file, path, &makes_room);
+            }
             let rev = format!("{}:{path}", merged.unwrap_or(tracking));
             let new = run_ok(vault, &[], &["show", &rev]).map(|o| o.stdout).ok();
             return new.is_none() || std::fs::read(&file).ok() != new;
@@ -923,7 +972,7 @@ fn refuse_overwrites(vault: &Path, tracking: &str, merged: Option<&str>) -> Resu
         // An ignored file where a folder must go.
         path.match_indices('/').any(|(i, _)| {
             let parent = &path[..i];
-            !gone.contains(&parent.to_lowercase())
+            !makes_room(parent)
                 && std::fs::symlink_metadata(top.join(parent)).is_ok_and(|m| m.is_file())
         })
     };
@@ -960,6 +1009,10 @@ pub fn push(vault: &Path, ctl: &Control) -> Result<usize, GitError> {
     }
     args.extend([name.as_str(), target.as_str()]);
     run_remote(vault, &args, ctl)?;
+    if !follows(vault, &name, &remote.remote_branch) {
+        // Sent; a failure here only delays what the panel shows.
+        let _ = fetch_branch(vault, &name, &remote.remote_branch, ctl);
+    }
     Ok(n)
 }
 
@@ -1800,6 +1853,15 @@ mod tests {
         run_ok(&m.b, &[], &["switch", "-q", "-c", "other"]).unwrap();
         assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
         assert!(m.b.join("x.md").exists());
+        // And again, in both directions.
+        write(&m.a, "y.md", "y\n");
+        save(&m.a, &m.info, "y");
+        push(&m.a, &ctl()).unwrap();
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+        write(&m.b, "z.md", "z\n");
+        save(&m.b, &m.info, "z");
+        assert_eq!(push(&m.b, &ctl()).unwrap(), 1);
+        assert!(snapshot(&m.b, &m.info).unwrap().outgoing.is_empty());
         // Not on the remote at all: nothing to receive, no error.
         run_ok(&m.b, &[], &["switch", "-q", "-c", "new"]).unwrap();
         assert_eq!(pull(&m.b, &ctl()).unwrap(), 0);
@@ -1831,5 +1893,54 @@ mod tests {
             "https://h.x/a/b"
         );
         assert_eq!(without_password("git@h.x:a/b.git"), "git@h.x:a/b.git");
+    }
+
+    #[test]
+    fn a_case_rename_does_not_replace_another_file() {
+        let Some(m) = machines() else { return };
+        run_ok(&m.a, &[], &["mv", "note.md", "tmp.md"]).unwrap();
+        run_ok(&m.a, &[], &["mv", "tmp.md", "Note.md"]).unwrap();
+        save(&m.a, &m.info, "case");
+        push(&m.a, &ctl()).unwrap();
+        write(&m.b, ".git/info/exclude", "Note.md\n");
+        write(&m.b, "Note.md", "one\n");
+        let two_files = std::fs::read_dir(&m.b)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().eq_ignore_ascii_case("note.md")
+            })
+            .count()
+            == 2;
+        if two_files {
+            write(&m.b, "Note.md", "secret\n");
+            assert!(pull(&m.b, &ctl()).is_err());
+            assert_eq!(read(&m.b, "Note.md"), "secret\n");
+        } else {
+            assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+            assert_eq!(read(&m.b, "Note.md"), "one\n");
+        }
+    }
+
+    #[test]
+    fn folders_that_make_room_do_not_block_a_pull() {
+        let Some(m) = machines() else { return };
+        write(&m.a, "topic/x.md", "x\n");
+        save(&m.a, &m.info, "folder");
+        push(&m.a, &ctl()).unwrap();
+        pull(&m.b, &ctl()).unwrap();
+        std::fs::remove_dir_all(m.a.join("topic")).unwrap();
+        write(&m.a, "topic", "now a file\n");
+        write(&m.a, "empty", "a file\n");
+        save(&m.a, &m.info, "file");
+        push(&m.a, &ctl()).unwrap();
+        std::fs::create_dir(m.b.join("empty")).unwrap();
+        write(&m.b, ".git/info/exclude", "*.tmp\n");
+        write(&m.b, "topic/mine.tmp", "mine\n");
+        assert!(pull(&m.b, &ctl()).is_err());
+        assert_eq!(read(&m.b, "topic/mine.tmp"), "mine\n");
+        std::fs::remove_file(m.b.join("topic/mine.tmp")).unwrap();
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+        assert_eq!(read(&m.b, "topic"), "now a file\n");
     }
 }
