@@ -1496,7 +1496,10 @@ mod tests {
         assert_eq!(before.remote.label().as_deref(), Some("origin/main"));
         assert_eq!(before.outgoing.len(), 1, "never pushed: all to send");
         assert_eq!(push(&a, &ctl()).unwrap(), 1);
-        run_ok(tmp.path(), &[], &["clone", "-q", "remote.git", "b"]).unwrap();
+        // Before the checkout: Git for Windows converts line endings.
+        let no_crlf = "core.autocrlf=false";
+        let clone = ["clone", "-q", "-c", no_crlf, "remote.git", "b"];
+        run_ok(tmp.path(), &[no_crlf.into()], &clone).unwrap();
         config(&b);
         Some(Machines {
             _tmp: tmp,
