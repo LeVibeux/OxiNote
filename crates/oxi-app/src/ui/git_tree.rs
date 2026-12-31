@@ -12,7 +12,8 @@ use super::icons;
 use super::theme::Palette;
 use crate::git_backup::{Availability, format_timestamp, relative_time, unix_now};
 use crate::git_sync::{
-    ChangeKind, FileChange, GraphCommit, GraphRow, RefKind, Snapshot, SyncOp, TreeRow, file_tree,
+    ChangeKind, DiffOf, FileChange, GraphCommit, GraphRow, RefKind, Snapshot, SyncOp, TreeRow,
+    file_tree,
 };
 use crate::state::AppState;
 
@@ -33,14 +34,13 @@ enum Act {
     Sync(SyncOp),
     Commit,
     AddRemote,
+    RemoveRemote,
+    Cancel,
     Settings,
     ToggleDir(String),
     ToggleCommit(usize),
-    Open {
-        file: FileChange,
-        diff: bool,
-        sha: Option<String>,
-    },
+    Open(FileChange),
+    Diff(FileChange, DiffOf),
 }
 
 fn apply(state: &mut AppState, snap: Option<&Snapshot>, act: Act) {
@@ -48,6 +48,8 @@ fn apply(state: &mut AppState, snap: Option<&Snapshot>, act: Act) {
         Act::Sync(op) => state.git_sync(op),
         Act::Commit => state.git_backup_now(),
         Act::AddRemote => state.git_add_remote(),
+        Act::RemoveRemote => state.git_remove_remote(),
+        Act::Cancel => state.git_cancel(),
         Act::Settings => state.open_settings(crate::workbench::SettingsPage::GitBackup),
         Act::ToggleDir(key) => {
             if !state.git.sync.collapsed.remove(&key) {
@@ -59,7 +61,8 @@ fn apply(state: &mut AppState, snap: Option<&Snapshot>, act: Act) {
                 state.git_toggle_commit(c);
             }
         }
-        Act::Open { file, diff, sha } => state.git_open_file(&file, diff, sha.as_deref()),
+        Act::Open(file) => state.git_open_file(&file),
+        Act::Diff(file, of) => state.git_show_diff(file, of),
     }
 }
 
@@ -83,6 +86,12 @@ pub fn source_control_pane(ui: &mut egui::Ui, state: &mut AppState) {
         }
         Availability::Ready => {}
     }
+    if state.git.repo.is_none()
+        && let Some(e) = &state.git.init_error
+    {
+        ui.label(RichText::new(e).small().color(red(ui)));
+        return;
+    }
     if state.git.repo.is_none() {
         hint(ui, "Ce vault n'est pas un dépôt Git.");
         if ui.button("Initialiser la sauvegarde Git…").clicked() {
@@ -102,7 +111,7 @@ pub fn source_control_pane(ui: &mut egui::Ui, state: &mut AppState) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| sections(ui, state, s, &mut acts));
         }
-        None => match &state.git.sync.error {
+        None => match &state.git.sync.read_error {
             Some(e) => {
                 ui.label(RichText::new(e).small().color(red(ui)));
             }
@@ -120,7 +129,7 @@ pub fn source_control_pane(ui: &mut egui::Ui, state: &mut AppState) {
 
 fn header(ui: &mut egui::Ui, state: &mut AppState, s: &Arc<Snapshot>, acts: &mut Vec<Act>) {
     let pal = Palette::of(ui.ctx());
-    let busy = state.git.is_busy();
+    let busy = state.git.is_busy() || s.blocked.is_some();
     let (ahead, behind) = (s.outgoing.len(), s.incoming.len());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -198,9 +207,16 @@ fn header(ui: &mut egui::Ui, state: &mut AppState, s: &Arc<Snapshot>, acts: &mut
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new(op.progress()).small().color(pal.muted));
+            if ui.small_button("Annuler").clicked() {
+                acts.push(Act::Cancel);
+            }
         });
     }
-    if let Some(e) = &state.git.sync.error {
+    if let Some(why) = &s.blocked {
+        ui.label(RichText::new(why).small().color(warning_color()));
+    }
+    let sync = &state.git.sync;
+    for e in [&sync.error, &sync.read_error].into_iter().flatten() {
         ui.label(RichText::new(e).small().color(red(ui)));
     }
     if s.remote.name.is_none() {
@@ -255,24 +271,34 @@ fn sections(ui: &mut egui::Ui, state: &AppState, s: &Snapshot, acts: &mut Vec<Ac
                     .color(pal.muted),
             );
         }
-        files(ui, state, "changes", &s.changes, None, 0.0, acts);
+        files(
+            ui,
+            state,
+            "changes",
+            &s.changes,
+            &DiffOf::Worktree,
+            0.0,
+            acts,
+        );
     });
     if let Some(label) = s.remote.label() {
-        let exchange = |ui: &mut egui::Ui, id, verb, commits: usize, list, acts: &mut Vec<Act>| {
-            if commits == 0 {
-                return;
-            }
-            let title = format!("{verb} ({commits} commit(s))");
-            section(ui, id, title, true, |ui| {
-                files(ui, state, id, list, None, 0.0, acts);
-            });
-        };
+        let exchange =
+            |ui: &mut egui::Ui, id, verb, commits: usize, list, of, acts: &mut Vec<Act>| {
+                if commits == 0 {
+                    return;
+                }
+                let title = format!("{verb} ({commits} commit(s))");
+                section(ui, id, title, true, |ui| {
+                    files(ui, state, id, list, of, 0.0, acts);
+                });
+            };
         exchange(
             ui,
             "git-in",
             "↓ À recevoir",
             s.incoming.len(),
             &s.incoming_files,
+            &DiffOf::Incoming,
             acts,
         );
         exchange(
@@ -281,6 +307,7 @@ fn sections(ui: &mut egui::Ui, state: &AppState, s: &Snapshot, acts: &mut Vec<Ac
             "↑ À envoyer",
             s.outgoing.len(),
             &s.outgoing_files,
+            &DiffOf::Outgoing,
             acts,
         );
         if s.remote.tracking.is_none() {
@@ -303,6 +330,61 @@ fn sections(ui: &mut egui::Ui, state: &AppState, s: &Snapshot, acts: &mut Vec<Ac
         }
         graph(ui, state, s, acts);
     });
+    if let Some(name) = &s.remote.name {
+        section(ui, "git-remote", format!("Distant : {name}"), false, |ui| {
+            let url = s.remote_url.as_deref().unwrap_or("");
+            ui.label(RichText::new(url).small().color(pal.muted));
+            let idle = !state.git.is_busy();
+            if ui
+                .add_enabled(idle, egui::Button::new("Détacher").small())
+                .on_hover_text("Ne plus utiliser ce dépôt distant, par exemple pour changer son adresse. Aucun commit n'est supprimé.")
+                .clicked()
+            {
+                acts.push(Act::RemoveRemote);
+            }
+        });
+    }
+}
+
+/// Window with the differences of the file clicked in the panel.
+pub fn diff_window(ctx: &egui::Context, state: &mut AppState) {
+    let Some(view) = state.git.sync.diff.clone() else {
+        return;
+    };
+    let pal = Palette::of(ctx);
+    let mut open = true;
+    let mut edit = false;
+    egui::Window::new(&view.file.path)
+        .id(egui::Id::unique("git-diff-window"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_pos([340.0, 90.0])
+        .default_size([560.0, 420.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(view.of.label()).small().color(pal.muted));
+                edit = ui.small_button("Ouvrir la note").clicked();
+            });
+            ui.separator();
+            match &view.lines {
+                None => {
+                    ui.label(RichText::new("Chargement…").color(pal.muted));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(pal.muted));
+                }
+                Some(Ok(lines)) if lines.is_empty() => {
+                    ui.label(RichText::new("Aucune différence de texte.").color(pal.muted));
+                }
+                Some(Ok(lines)) => super::git_ui::draw_diff(ui, "git-diff-lines", lines),
+            }
+        });
+    if edit {
+        state.git_open_file(&view.file);
+    }
+    if !open || edit {
+        state.git.sync.diff = None;
+    }
 }
 
 fn kind_color(ui: &egui::Ui, kind: ChangeKind) -> Color32 {
@@ -328,13 +410,13 @@ fn text_in(ui: &egui::Ui, pos: Pos2, width: f32, text: &str, size: f32, color: C
     drawn.x
 }
 
-/// The files as a tree. `sha`: the commit they belong to.
+/// The files as a tree. `of`: the versions their differences compare.
 fn files(
     ui: &mut egui::Ui,
     state: &AppState,
     id: &str,
     list: &[FileChange],
-    sha: Option<&str>,
+    of: &DiffOf,
     indent: f32,
     acts: &mut Vec<Act>,
 ) {
@@ -392,23 +474,17 @@ fn files(
                 let color = if f.in_vault { pal.text } else { pal.faint };
                 text_in(ui, p, right.x - 20.0 - p.x, &name, 13.0, color);
                 badge(f.kind.letter(), kind_color(ui, f.kind));
-                let mut open = |diff| {
-                    acts.push(Act::Open {
-                        file: f.clone(),
-                        diff,
-                        sha: sha.map(str::to_string),
-                    });
-                };
+                let diff = || Act::Diff(f.clone(), of.clone());
                 if resp.clicked() {
-                    open(true);
+                    acts.push(diff());
                 }
                 resp.context_menu(|ui| {
                     if ui.button("Ouvrir").clicked() {
-                        open(false);
+                        acts.push(Act::Open(f.clone()));
                         ui.close();
                     }
                     if ui.button("Voir les différences").clicked() {
-                        open(true);
+                        acts.push(diff());
                         ui.close();
                     }
                 });
@@ -509,7 +585,13 @@ fn graph(ui: &mut egui::Ui, state: &AppState, s: &Snapshot, acts: &mut Vec<Act>)
             Some(Some(list)) if list.is_empty() => {
                 note(ui, left, "Aucun fichier modifié.");
             }
-            Some(Some(list)) => files(ui, state, &c.sha, list, Some(&c.sha), left, acts),
+            Some(Some(list)) => {
+                let of = DiffOf::Commit {
+                    sha: c.sha.clone(),
+                    parent: c.parents.first().cloned(),
+                };
+                files(ui, state, &c.sha, list, &of, left, acts);
+            }
             _ => note(ui, left, "Chargement…"),
         }
         // The lanes go on beside the files.

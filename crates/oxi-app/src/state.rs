@@ -581,14 +581,37 @@ impl AppState {
             .min_by(f64::total_cmp)
     }
 
-    /// Write a dirty buffer to disk. Returns false on error.
+    /// Write a dirty buffer to disk. Returns false when it was not written:
+    /// on error, when the file changed on disk meanwhile, or while a git
+    /// merge is rewriting the vault (the buffer stays dirty: retried later).
     pub fn save(&mut self, path: &NotePath) -> bool {
+        let gate = self.git.gate.clone();
+        let Ok(_files) = gate.try_lock() else {
+            return false;
+        };
+        self.write_buffer(path)
+    }
+
+    fn write_buffer(&mut self, path: &NotePath) -> bool {
         let Some(b) = self.buffers.get(path) else {
             return true;
         };
         if !b.is_dirty() || b.conflict.is_some() {
             return true;
         }
+        // The watcher may not have told yet: never write over a version of
+        // the file that the user has not seen.
+        if let Ok(disk) = self.vault.read_to_string(path)
+            && disk != b.saved
+        {
+            self.on_disk_change(path);
+            if self.buffers.get(path).is_some_and(|b| b.conflict.is_some()) {
+                return false;
+            }
+        }
+        let Some(b) = self.buffers.get(path) else {
+            return true;
+        };
         let text = b.text.clone();
         match self.vault.write(path, &text) {
             Ok(()) => {
@@ -688,6 +711,14 @@ impl AppState {
                 self.index.update_file(self.vault.as_read(), &to);
                 self.retarget(&from, &to);
             }
+        }
+    }
+
+    /// Compare every open note with its file (after a pull).
+    pub(crate) fn recheck_buffers(&mut self) {
+        let open: Vec<NotePath> = self.buffers.keys().cloned().collect();
+        for p in open {
+            self.on_disk_change(&p);
         }
     }
 
@@ -1248,7 +1279,15 @@ impl AppState {
 
     /// Called before the app exits.
     pub fn shutdown(&mut self) {
-        self.save_all();
+        // Wait for a merge in progress (a local, short step) and let no
+        // other one start: it would be killed half-way.
+        let gate = self.git.gate.clone();
+        let mut closed = crate::git_sync::lock(&gate);
+        *closed = true;
+        let open: Vec<NotePath> = self.buffers.keys().cloned().collect();
+        for p in open {
+            self.write_buffer(&p);
+        }
         self.git_backup_on_exit();
         self.save_workspace();
     }

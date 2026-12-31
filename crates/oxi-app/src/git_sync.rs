@@ -9,13 +9,16 @@
 //! forced, and a pull that conflicts is cancelled as a whole.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use oxi_core::NotePath;
 
 use crate::git_backup::{
-    BackupOutcome, GitError, Msg, Out, RepoInfo, backup, identity_cfg, run, run_ok,
+    BackupOutcome, DiffLine, GitError, Msg, Out, RepoInfo, backup, diff_lines, identity_cfg, run,
+    run_limited, run_ok, unfinished,
 };
 use crate::state::{AppState, OpenIn};
 
@@ -23,6 +26,25 @@ use crate::state::{AppState, OpenIn};
 pub const MAX_COMMITS: usize = 300;
 /// Delay between two refreshes while the panel is visible.
 const REFRESH_SECS: f64 = 3.0;
+/// A fetch or a push that lasts longer is stopped.
+const REMOTE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// Larger files are not compared.
+const MAX_DIFF_BYTES: usize = 1_000_000;
+
+/// Lock held by whoever writes the files of the vault: the editor when it
+/// saves, a pull when it merges. The value is true once the vault is closed.
+pub(crate) type Gate = Arc<Mutex<bool>>;
+
+pub(crate) fn lock(gate: &Gate) -> MutexGuard<'_, bool> {
+    gate.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an exchange with the remote shares with the app.
+#[derive(Debug, Clone, Default)]
+pub struct Control {
+    pub(crate) gate: Gate,
+    pub(crate) cancel: Arc<AtomicBool>,
+}
 
 // ---------------------------------------------------------------------------
 // Changed files
@@ -69,6 +91,9 @@ pub struct FileChange {
     pub path: String,
     pub kind: ChangeKind,
     pub in_vault: bool,
+    /// Path in the repository, and the one before a rename.
+    repo_path: String,
+    old_path: Option<String>,
 }
 
 impl FileChange {
@@ -78,6 +103,8 @@ impl FileChange {
             path: inside.unwrap_or(repo_path).to_string(),
             kind,
             in_vault: inside.is_some(),
+            repo_path: repo_path.to_string(),
+            old_path: None,
         }
     }
 }
@@ -90,10 +117,12 @@ fn parse_status(text: &str, prefix: &str) -> Vec<FileChange> {
         let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
             continue;
         };
-        if xy.contains(['R', 'C']) {
-            // The next field is the old path.
-            it.next();
-        }
+        // The next field is the old path.
+        let old = if xy.contains(['R', 'C']) {
+            it.next()
+        } else {
+            None
+        };
         let kind = match xy {
             "??" => ChangeKind::Untracked,
             "AA" | "DD" => ChangeKind::Conflict,
@@ -103,7 +132,9 @@ fn parse_status(text: &str, prefix: &str) -> Vec<FileChange> {
             _ if xy.contains(['A', 'C']) => ChangeKind::Added,
             _ => ChangeKind::Modified,
         };
-        out.push(FileChange::new(path, kind, prefix));
+        let mut change = FileChange::new(path, kind, prefix);
+        change.old_path = old.map(str::to_string);
+        out.push(change);
     }
     out
 }
@@ -113,15 +144,21 @@ fn parse_name_status(text: &str, prefix: &str) -> Vec<FileChange> {
     let mut out = Vec::new();
     let mut it = text.split('\0').filter(|s| !s.is_empty());
     while let (Some(code), Some(path)) = (it.next(), it.next()) {
-        let (kind, path) = match code.as_bytes()[0] {
-            b'A' => (ChangeKind::Added, path),
-            b'D' => (ChangeKind::Deleted, path),
-            b'R' => (ChangeKind::Renamed, it.next().unwrap_or(path)),
-            b'C' => (ChangeKind::Added, it.next().unwrap_or(path)),
-            b'U' => (ChangeKind::Conflict, path),
-            _ => (ChangeKind::Modified, path),
+        let kind = match code.as_bytes()[0] {
+            b'A' | b'C' => ChangeKind::Added,
+            b'D' => ChangeKind::Deleted,
+            b'R' => ChangeKind::Renamed,
+            b'U' => ChangeKind::Conflict,
+            _ => ChangeKind::Modified,
         };
-        out.push(FileChange::new(path, kind, prefix));
+        let change = if code.starts_with(['R', 'C']) {
+            let mut c = FileChange::new(it.next().unwrap_or(path), kind, prefix);
+            c.old_path = Some(path.to_string());
+            c
+        } else {
+            FileChange::new(path, kind, prefix)
+        };
+        out.push(change);
     }
     out
 }
@@ -367,7 +404,13 @@ fn query(vault: &Path, args: &[&str]) -> Option<String> {
 pub fn remote_of(vault: &Path) -> Result<Remote, GitError> {
     let names = run_ok(vault, &[], &["remote"])?.text();
     let names: Vec<&str> = names.lines().map(str::trim).collect();
-    let Some(branch) = query(vault, &["symbolic-ref", "--short", "-q", "HEAD"]) else {
+    // Not `--short`: it answers `heads/main` when a tag is also named `main`.
+    let head = query(vault, &["symbolic-ref", "-q", "HEAD"]);
+    let Some(branch) = head
+        .as_deref()
+        .and_then(|h| h.strip_prefix("refs/heads/"))
+        .map(str::to_string)
+    else {
         return Ok(Remote {
             name: names.first().map(|s| s.to_string()),
             ..Remote::default()
@@ -443,6 +486,10 @@ fn incoming(vault: &Path, remote: &Remote) -> Result<HashSet<String>, GitError> 
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub remote: Remote,
+    /// Address of the remote, without any password.
+    pub remote_url: Option<String>,
+    /// A merge, a rebase... is not finished: nothing can be done here.
+    pub blocked: Option<String>,
     /// Files changed since the last commit.
     pub changes: Vec<FileChange>,
     /// Commits to push and the files they change.
@@ -488,7 +535,21 @@ pub fn snapshot(vault: &Path, info: &RepoInfo) -> Result<Snapshot, GitError> {
         if !inc.is_empty() {
             incoming_files = side(format!("HEAD...{t}"));
         }
+    } else if !out.is_empty() && query(vault, &["for-each-ref", "refs/remotes"]).is_none() {
+        // Nothing was ever pushed: every file goes.
+        let all = run_ok(vault, &[], &["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
+        outgoing_files = all
+            .text()
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(|p| FileChange::new(p, ChangeKind::Added, prefix))
+            .collect();
     }
+    let remote_url = remote
+        .name
+        .as_ref()
+        .and_then(|n| query(vault, &["config", "--get", &format!("remote.{n}.url")]))
+        .map(|u| without_password(&u));
     let n = format!("-n{MAX_COMMITS}");
     let mut args = vec![
         "log",
@@ -508,6 +569,8 @@ pub fn snapshot(vault: &Path, info: &RepoInfo) -> Result<Snapshot, GitError> {
     let rows = layout(&commits);
     Ok(Snapshot {
         remote,
+        remote_url,
+        blocked: unfinished(vault)?,
         changes,
         outgoing: out,
         outgoing_files,
@@ -535,13 +598,106 @@ pub fn commit_files(
     Ok(parse_name_status(&out.text(), &info.prefix))
 }
 
+/// `https://user:token@host/x` -> `https://host/x`.
+fn without_password(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+            format!("{scheme}://{host}/{path}")
+        }
+        None => url.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differences of a file
+// ---------------------------------------------------------------------------
+
+/// The two versions of a file to compare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffOf {
+    /// Last commit and the file on disk.
+    Worktree,
+    /// A commit and its first parent.
+    Commit { sha: String, parent: Option<String> },
+    /// What a pull would bring.
+    Incoming,
+    /// What a push would send.
+    Outgoing,
+}
+
+impl DiffOf {
+    pub fn label(&self) -> String {
+        match self {
+            DiffOf::Worktree => "Modifications depuis le dernier commit".into(),
+            DiffOf::Commit { sha, .. } => {
+                format!("Modifié par le commit {}", sha.get(..7).unwrap_or(sha))
+            }
+            DiffOf::Incoming => "Ce que le prochain pull apportera".into(),
+            DiffOf::Outgoing => "Ce que le prochain push enverra".into(),
+        }
+    }
+}
+
+pub fn file_diff(vault: &Path, file: &FileChange, of: &DiffOf) -> Result<Vec<DiffLine>, GitError> {
+    let blob = |rev: &str, path: &str| {
+        run_ok(vault, &[], &["show", &format!("{rev}:{path}")]).map(|o| o.stdout)
+    };
+    // Commits holding the old and the new version (`None`: no version).
+    let (old_rev, new_rev) = match of {
+        DiffOf::Worktree => (Some("HEAD".to_string()), None),
+        DiffOf::Commit { sha, parent } => (parent.clone(), Some(sha.clone())),
+        DiffOf::Incoming | DiffOf::Outgoing => {
+            let tracking = remote_of(vault)?.tracking;
+            let base = tracking
+                .as_ref()
+                .and_then(|t| query(vault, &["merge-base", "HEAD", t]));
+            let new = if *of == DiffOf::Incoming {
+                tracking
+            } else {
+                Some("HEAD".into())
+            };
+            (base, new)
+        }
+    };
+    let old_path = file.old_path.as_ref().unwrap_or(&file.repo_path);
+    let old = match old_rev {
+        Some(rev) if !matches!(file.kind, ChangeKind::Added | ChangeKind::Untracked) => {
+            blob(&rev, old_path)?
+        }
+        _ => Vec::new(),
+    };
+    let new = match new_rev {
+        _ if file.kind == ChangeKind::Deleted => Vec::new(),
+        Some(rev) => blob(&rev, &file.repo_path)?,
+        None => std::fs::read(toplevel(vault)?.join(&file.repo_path))
+            .map_err(|e| GitError::Failed(e.to_string()))?,
+    };
+    if old.contains(&0) || new.contains(&0) {
+        return Err(GitError::Failed("Fichier binaire : pas d'aperçu.".into()));
+    }
+    if old.len().max(new.len()) > MAX_DIFF_BYTES {
+        return Err(GitError::Failed(
+            "Fichier trop volumineux pour l'aperçu.".into(),
+        ));
+    }
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Ok(diff_lines(&text(&old), &text(&new), 3))
+}
+
+fn toplevel(vault: &Path) -> Result<PathBuf, GitError> {
+    let out = run_ok(vault, &[], &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(out.text().trim_end_matches(['\n', '\r'])))
+}
+
 // ---------------------------------------------------------------------------
 // Fetch, pull, push
 // ---------------------------------------------------------------------------
 
 /// Run a command that talks to the remote. There is no terminal to answer
 /// questions: it must fail instead of waiting for ever.
-fn run_remote(vault: &Path, args: &[&str]) -> Result<Out, GitError> {
+fn run_remote(vault: &Path, args: &[&str], ctl: &Control) -> Result<Out, GitError> {
     let mut cfg = vec![
         "http.lowSpeedLimit=1000".to_string(),
         "http.lowSpeedTime=30".to_string(),
@@ -551,9 +707,13 @@ fn run_remote(vault: &Path, args: &[&str]) -> Result<Out, GitError> {
         .any(|v| std::env::var_os(v).is_some())
         || query(vault, &["config", "--get", "core.sshCommand"]).is_some();
     if !custom_ssh {
-        cfg.push("core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=15".into());
+        cfg.push(
+            "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=15 \
+             -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+                .into(),
+        );
     }
-    let out = run(vault, &cfg, args, None)?;
+    let out = run_limited(vault, &cfg, args, REMOTE_LIMIT, &ctl.cancel)?;
     if out.ok {
         Ok(out)
     } else {
@@ -601,78 +761,190 @@ fn require_remote(vault: &Path) -> Result<(Remote, String), GitError> {
     Ok((remote, name))
 }
 
-fn merge_in_progress(vault: &Path) -> bool {
-    query(vault, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_some()
-}
-
-fn refuse_during_merge(vault: &Path) -> Result<(), GitError> {
-    if merge_in_progress(vault) {
-        return Err(GitError::Failed(
-            "Une fusion est déjà en cours dans ce dépôt : termine-la d'abord.".into(),
-        ));
-    }
-    Ok(())
+fn refuse_if_unfinished(vault: &Path) -> Result<(), GitError> {
+    unfinished(vault)?.map_or(Ok(()), |why| Err(GitError::Failed(why)))
 }
 
 /// `git fetch`: learn what the remote has, change no file.
-pub fn fetch(vault: &Path) -> Result<usize, GitError> {
-    let (_, name) = require_remote(vault)?;
-    run_remote(vault, &["fetch", "-q", &name])?;
-    Ok(incoming(vault, &remote_of(vault)?)?.len())
+pub fn fetch(vault: &Path, ctl: &Control) -> Result<usize, GitError> {
+    let (remote, name) = require_remote(vault)?;
+    run_remote(vault, &["fetch", "-q", &name], ctl)?;
+    let mut now = remote_of(vault)?;
+    if now.tracking.is_none() {
+        // The branch is new on the remote's side of things, or this clone
+        // does not follow it (`--single-branch`): ask for it by name.
+        let b = &remote.remote_branch;
+        let spec = format!("+refs/heads/{b}:refs/remotes/{name}/{b}");
+        match run_remote(vault, &["fetch", "-q", &name, &spec], ctl) {
+            Err(GitError::Failed(m)) if m.contains("couldn't find remote ref") => return Ok(0),
+            other => other.map(|_| ())?,
+        }
+        now = remote_of(vault)?;
+    }
+    Ok(incoming(vault, &now)?.len())
 }
 
 /// Fetch, then merge the remote branch. Returns the number of commits
-/// received. On a conflict the merge is cancelled: the vault is left as it
-/// was before the pull.
-pub fn pull(vault: &Path) -> Result<usize, GitError> {
-    refuse_during_merge(vault)?;
-    let n = fetch(vault)?;
+/// received. The merge is tried without touching any file first: when it
+/// conflicts, or would replace a file git does not know, nothing changes.
+pub fn pull(vault: &Path, ctl: &Control) -> Result<usize, GitError> {
+    refuse_if_unfinished(vault)?;
+    let n = fetch(vault, ctl)?;
     let remote = remote_of(vault)?;
     let (Some(tracking), true) = (&remote.tracking, n > 0) else {
         return Ok(0);
     };
+    // The editor saves nothing from here to the end of the merge.
+    let closed = lock(&ctl.gate);
+    if *closed || ctl.cancel.load(Ordering::SeqCst) {
+        return Err(GitError::Failed("Opération annulée.".into()));
+    }
+    let merged = try_merge(vault, tracking)?;
+    refuse_overwrites(vault, tracking, merged.as_deref())?;
     // An autostash that conflicts would leave markers in the notes.
     let mut cfg = identity_cfg(vault);
     cfg.push("merge.autoStash=false".into());
-    let out = run(
-        vault,
-        &cfg,
-        &["merge", "-q", "--ff", "--no-edit", tracking],
-        None,
-    )?;
+    let args = [
+        "merge",
+        "-q",
+        "--ff",
+        "--commit",
+        "--no-squash",
+        "--no-edit",
+        tracking,
+    ];
+    let out = run(vault, &cfg, &args, None)?;
     if out.ok {
         return Ok(n);
     }
-    if !merge_in_progress(vault) {
-        if out.stderr.contains("index.lock") {
-            return Err(GitError::Locked);
-        }
-        return Err(GitError::Failed(explain(&out.message())));
+    if out.stderr.contains("index.lock") {
+        return Err(GitError::Locked);
     }
-    let files = run_ok(
-        vault,
-        &[],
-        &["diff", "--name-only", "--diff-filter=U", "-z"],
-    )
-    .map(|o| {
-        let text = o.text();
-        let names: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+    // Only with a git too old for `try_merge`, or a hook that refuses.
+    if query(vault, &["rev-parse", "--verify", "-q", "MERGE_HEAD"]).is_some() {
+        let files = run_ok(
+            vault,
+            &[],
+            &["diff", "--name-only", "--diff-filter=U", "-z"],
+        )?;
+        run_ok(vault, &[], &["merge", "--abort"]).map_err(|e| {
+            GitError::Failed(format!(
+                "La fusion a échoué et n'a pas pu être annulée : termine-la avec un outil Git \
+                 avant de continuer.\n{e}"
+            ))
+        })?;
+        if !files.stdout.is_empty() {
+            return Err(conflict(&files.text()));
+        }
+    }
+    Err(GitError::Failed(explain(&out.message())))
+}
+
+fn conflict(files: &str) -> GitError {
+    let names: Vec<&str> = files.split('\0').filter(|s| !s.is_empty()).collect();
+    GitError::Failed(format!(
+        "Conflit entre tes modifications et celles du distant : {}. Le pull a été annulé, \
+         aucun fichier n'a changé. Fusionne avec un outil Git, puis réessaie.",
         names.join(", ")
-    })
-    .unwrap_or_default();
-    run_ok(vault, &[], &["merge", "--abort"])?;
-    if files.is_empty() {
-        return Err(GitError::Failed(out.message()));
+    ))
+}
+
+/// Merge in memory (git 2.38+): the resulting tree, or the conflict. `None`
+/// when git cannot tell; the real merge will.
+fn try_merge(vault: &Path, tracking: &str) -> Result<Option<String>, GitError> {
+    if !has_commits(vault) {
+        return Ok(None);
+    }
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "-z",
+        "--name-only",
+        "--no-messages",
+        "HEAD",
+        tracking,
+    ];
+    let out = run(vault, &[], &args, None)?;
+    let text = out.text();
+    let (tree, files) = text.split_once('\0').unwrap_or((&text, ""));
+    match out.code {
+        Some(0) => Ok(Some(tree.trim().to_string())),
+        Some(1) if !files.is_empty() => Err(conflict(files)),
+        _ => Ok(None),
+    }
+}
+
+/// Git replaces ignored files without a word when a merge brings a file of
+/// the same name, and they are in no commit: refuse instead.
+fn refuse_overwrites(vault: &Path, tracking: &str, merged: Option<&str>) -> Result<(), GitError> {
+    let range = format!("HEAD...{tracking}");
+    let diff = ["diff", "--name-status", "--no-renames", "-z"];
+    let changes = if !has_commits(vault) {
+        let all = run_ok(
+            vault,
+            &[],
+            &["ls-tree", "-r", "-z", "--name-only", tracking],
+        )?;
+        all.text()
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(|p| FileChange::new(p, ChangeKind::Added, ""))
+            .collect()
+    } else {
+        let revs = match merged {
+            Some(tree) => vec!["HEAD", tree, "--"],
+            None => vec![range.as_str(), "--"],
+        };
+        let out = run(vault, &[], &[&diff[..], &revs].concat(), None)?;
+        if !out.ok {
+            // Unrelated histories: the merge itself refuses.
+            return Ok(());
+        }
+        parse_name_status(&out.text(), "")
+    };
+    // Files that make room (also `Note.md` for `note.md`, the same file on
+    // Windows and macOS).
+    let gone: HashSet<String> = changes
+        .iter()
+        .filter(|c| c.kind == ChangeKind::Deleted)
+        .map(|c| c.repo_path.to_lowercase())
+        .collect();
+    let top = toplevel(vault)?;
+    let in_the_way = |path: &str| -> bool {
+        if gone.contains(&path.to_lowercase()) {
+            return false;
+        }
+        let file = top.join(path);
+        if std::fs::symlink_metadata(&file).is_ok() {
+            let rev = format!("{}:{path}", merged.unwrap_or(tracking));
+            let new = run_ok(vault, &[], &["show", &rev]).map(|o| o.stdout).ok();
+            return new.is_none() || std::fs::read(&file).ok() != new;
+        }
+        // An ignored file where a folder must go.
+        path.match_indices('/').any(|(i, _)| {
+            let parent = &path[..i];
+            !gone.contains(&parent.to_lowercase())
+                && std::fs::symlink_metadata(top.join(parent)).is_ok_and(|m| m.is_file())
+        })
+    };
+    let blocking: Vec<&str> = changes
+        .iter()
+        .filter(|c| c.kind == ChangeKind::Added && in_the_way(&c.repo_path))
+        .map(|c| c.repo_path.as_str())
+        .collect();
+    if blocking.is_empty() {
+        return Ok(());
     }
     Err(GitError::Failed(format!(
-        "Conflit entre tes modifications et celles du distant : {files}. Le pull a été annulé, \
-         tes notes sont intactes. Fusionne ces fichiers avec un outil Git, puis réessaie."
+        "Le pull remplacerait des fichiers absents de Git sur cette machine (nouveaux ou \
+         ignorés) : {}. Renomme-les ou déplace-les, puis réessaie.",
+        blocking.join(", ")
     )))
 }
 
 /// Push the current branch (never forced). Returns the number of commits
 /// sent.
-pub fn push(vault: &Path) -> Result<usize, GitError> {
+pub fn push(vault: &Path, ctl: &Control) -> Result<usize, GitError> {
     let (remote, name) = require_remote(vault)?;
     if !has_commits(vault) {
         return Err(GitError::Failed("Aucun commit à envoyer.".into()));
@@ -687,12 +959,17 @@ pub fn push(vault: &Path) -> Result<usize, GitError> {
         args.push("-u");
     }
     args.extend([name.as_str(), target.as_str()]);
-    run_remote(vault, &args)?;
+    run_remote(vault, &args, ctl)?;
     Ok(n)
 }
 
 pub fn add_remote(vault: &Path, url: &str) -> Result<(), GitError> {
     run_ok(vault, &[], &["remote", "add", "--", "origin", url]).map(|_| ())
+}
+
+/// Forget the remote (its address and what is known of its branches).
+pub fn remove_remote(vault: &Path, name: &str) -> Result<(), GitError> {
+    run_ok(vault, &[], &["remote", "remove", "--", name]).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -726,28 +1003,30 @@ pub struct SyncReport {
     pub sent: usize,
 }
 
+/// `report` tells what was done, even when a later step fails.
 fn execute(
     op: SyncOp,
     vault: &Path,
     info: &RepoInfo,
     template: &str,
-) -> Result<SyncReport, GitError> {
-    let mut r = SyncReport::default();
+    ctl: &Control,
+    report: &mut SyncReport,
+) -> Result<(), GitError> {
     match op {
-        SyncOp::Fetch => r.received = fetch(vault)?,
-        SyncOp::Pull => r.received = pull(vault)?,
-        SyncOp::Push => r.sent = push(vault)?,
+        SyncOp::Fetch => report.received = fetch(vault, ctl)?,
+        SyncOp::Pull => report.received = pull(vault, ctl)?,
+        SyncOp::Push => report.sent = push(vault, ctl)?,
         SyncOp::Sync => {
             require_remote(vault)?;
-            refuse_during_merge(vault)?;
+            refuse_if_unfinished(vault)?;
             if let BackupOutcome::Committed { files, .. } = backup(vault, info, template)? {
-                r.committed = files;
+                report.committed = files;
             }
-            r.received = pull(vault)?;
-            r.sent = push(vault)?;
+            report.received = pull(vault, ctl)?;
+            report.sent = push(vault, ctl)?;
         }
     }
-    Ok(r)
+    Ok(())
 }
 
 fn describe(op: SyncOp, r: SyncReport) -> String {
@@ -765,6 +1044,15 @@ fn describe(op: SyncOp, r: SyncReport) -> String {
     }
 }
 
+/// Window with the differences of a file.
+#[derive(Debug, Clone)]
+pub struct DiffView {
+    pub file: FileChange,
+    pub of: DiffOf,
+    /// `None` while loading.
+    pub lines: Option<Result<Vec<DiffLine>, String>>,
+}
+
 /// State of the source control panel.
 #[derive(Default)]
 pub struct SyncState {
@@ -774,8 +1062,14 @@ pub struct SyncState {
     asked: Option<(f64, u64)>,
     /// Exchange with the remote in progress.
     pub op: Option<SyncOp>,
-    /// Last failure, shown until the next success.
+    /// Asks the exchange in progress to stop.
+    cancel: Arc<AtomicBool>,
+    /// Last failed operation, shown until the next one.
     pub error: Option<String>,
+    /// The repository could not be read the last time.
+    pub read_error: Option<String>,
+    /// Differences shown in a window.
+    pub diff: Option<DiffView>,
     /// Commit message being typed (empty: the template of the settings).
     pub message: String,
     pub remote_url: String,
@@ -790,8 +1084,9 @@ pub struct SyncState {
 pub(crate) enum SyncMsg {
     Snapshot(Result<Arc<Snapshot>, GitError>),
     CommitFiles(String, Result<Vec<FileChange>, GitError>),
-    Done(SyncOp, Result<SyncReport, GitError>),
-    RemoteAdded(Result<(), GitError>),
+    Done(SyncOp, SyncReport, Result<(), GitError>),
+    RemoteChanged(Result<(), GitError>, &'static str),
+    Diff(FileChange, DiffOf, Result<Vec<DiffLine>, GitError>),
 }
 
 impl AppState {
@@ -859,8 +1154,21 @@ impl AppState {
         self.git.sync.op = Some(op);
         self.git.sync.error = None;
         let template = self.git.commit_template();
-        self.git
-            .spawn(move || Msg::Sync(SyncMsg::Done(op, execute(op, &root, &info, &template))));
+        let ctl = Control {
+            gate: self.git.gate.clone(),
+            cancel: Arc::default(),
+        };
+        self.git.sync.cancel = ctl.cancel.clone();
+        self.git.spawn(move || {
+            let mut report = SyncReport::default();
+            let res = execute(op, &root, &info, &template, &ctl, &mut report);
+            Msg::Sync(SyncMsg::Done(op, report, res))
+        });
+    }
+
+    /// Stop the exchange with the remote.
+    pub fn git_cancel(&mut self) {
+        self.git.sync.cancel.store(true, Ordering::SeqCst);
     }
 
     pub fn git_add_remote(&mut self) {
@@ -868,8 +1176,46 @@ impl AppState {
         let Some(root) = self.vault.root().filter(|_| !url.is_empty()) else {
             return;
         };
-        self.git
-            .spawn(move || Msg::Sync(SyncMsg::RemoteAdded(add_remote(&root, &url))));
+        self.git.spawn(move || {
+            Msg::Sync(SyncMsg::RemoteChanged(
+                add_remote(&root, &url),
+                "Dépôt distant ajouté.",
+            ))
+        });
+    }
+
+    /// Detach the remote; its address goes back to the form.
+    pub fn git_remove_remote(&mut self) {
+        let snap = self.git.sync.snap.clone();
+        let (Some(root), Some(snap)) = (self.vault.root(), snap) else {
+            return;
+        };
+        let Some(name) = snap.remote.name.clone() else {
+            return;
+        };
+        self.git.sync.remote_url = snap.remote_url.clone().unwrap_or_default();
+        self.git.spawn(move || {
+            Msg::Sync(SyncMsg::RemoteChanged(
+                remove_remote(&root, &name),
+                "Dépôt distant détaché.",
+            ))
+        });
+    }
+
+    /// Show the differences of a file in a window.
+    pub fn git_show_diff(&mut self, file: FileChange, of: DiffOf) {
+        let Some(root) = self.vault.root() else {
+            return;
+        };
+        self.git.sync.diff = Some(DiffView {
+            file: file.clone(),
+            of: of.clone(),
+            lines: None,
+        });
+        self.git.spawn(move || {
+            let lines = file_diff(&root, &file, &of);
+            Msg::Sync(SyncMsg::Diff(file, of, lines))
+        });
     }
 
     /// "Git : ouvrir le contrôle de source".
@@ -878,23 +1224,14 @@ impl AppState {
         self.settings.left_pane = crate::settings::LeftPane::Git;
     }
 
-    /// Open a file of the panel; with `diff`, also its history, at commit
-    /// `sha` or else compared with the last commit.
-    pub fn git_open_file(&mut self, file: &FileChange, diff: bool, sha: Option<&str>) {
+    /// Open a file of the panel in the editor.
+    pub fn git_open_file(&mut self, file: &FileChange) {
         let path = NotePath::new(&file.path)
             .ok()
             .filter(|p| file.in_vault && self.files.contains(p));
-        let Some(path) = path else {
-            self.info(format!(
-                "« {} » ne peut pas être ouvert dans le vault.",
-                file.path
-            ));
-            return;
-        };
-        self.open(&path, OpenIn::CurrentTab);
-        if diff {
-            self.git_open_history();
-            self.git_show_version(&path, sha);
+        match path {
+            Some(p) => self.open(&p, OpenIn::CurrentTab),
+            None => self.info(format!("« {} » n'est pas dans le vault ici.", file.path)),
         }
     }
 
@@ -906,9 +1243,10 @@ impl AppState {
                     Ok(s) => {
                         self.git.changes = Some(s.changes.len());
                         self.git.sync.snap = Some(s);
+                        self.git.sync.read_error = None;
                     }
                     Err(GitError::Locked) => {}
-                    Err(e) => self.git.sync.error = Some(e.to_string()),
+                    Err(e) => self.git.sync.read_error = Some(e.to_string()),
                 }
             }
             SyncMsg::CommitFiles(sha, res) => match res {
@@ -921,34 +1259,39 @@ impl AppState {
                     self.error(format!("Git : {e}"));
                 }
             },
-            SyncMsg::Done(op, res) => {
+            SyncMsg::Diff(file, of, res) => {
+                if let Some(d) = &mut self.git.sync.diff
+                    && d.file == file
+                    && d.of == of
+                {
+                    d.lines = Some(res.map_err(|e| e.to_string()));
+                }
+            }
+            SyncMsg::Done(op, r, res) => {
                 self.git.sync.op = None;
+                // Before the next autosave, without waiting for the watcher.
+                self.recheck_buffers();
                 // Even a failed sync may have committed or received.
                 self.git.touch();
                 self.git.refresh_status(self.now);
+                if r.committed > 0 {
+                    self.git.sync.message.clear();
+                    self.git.last_commit = Some(crate::git_backup::unix_now());
+                }
                 match res {
-                    Ok(r) => {
-                        if op == SyncOp::Sync {
-                            self.git.sync.message.clear();
-                        }
-                        if r.committed > 0 {
-                            self.git.last_commit = Some(crate::git_backup::unix_now());
-                        }
-                        self.info(format!("Git : {}", describe(op, r)));
-                    }
+                    Ok(()) => self.info(format!("Git : {}", describe(op, r))),
                     Err(e) => {
                         self.git.sync.error = Some(e.to_string());
                         self.error(format!("Git : {e}"));
                     }
                 }
             }
-            SyncMsg::RemoteAdded(res) => {
+            SyncMsg::RemoteChanged(res, done) => {
                 self.git.touch();
                 match res {
                     Ok(()) => {
-                        self.git.sync.remote_url.clear();
                         self.git.sync.error = None;
-                        self.info("Dépôt distant ajouté.");
+                        self.info(done);
                     }
                     Err(e) => self.git.sync.error = Some(e.to_string()),
                 }
@@ -1092,6 +1435,15 @@ mod tests {
         assert_eq!(explain("something else"), "something else");
     }
 
+    fn ctl() -> Control {
+        Control::default()
+    }
+
+    fn sync(vault: &Path, info: &RepoInfo) -> Result<SyncReport, GitError> {
+        let mut r = SyncReport::default();
+        execute(SyncOp::Sync, vault, info, "sync", &ctl(), &mut r).map(|()| r)
+    }
+
     // ----- two machines sharing a remote -----
 
     struct Machines {
@@ -1143,7 +1495,7 @@ mod tests {
         let before = snapshot(&a, &info).unwrap();
         assert_eq!(before.remote.label().as_deref(), Some("origin/main"));
         assert_eq!(before.outgoing.len(), 1, "never pushed: all to send");
-        assert_eq!(push(&a).unwrap(), 1);
+        assert_eq!(push(&a, &ctl()).unwrap(), 1);
         run_ok(tmp.path(), &[], &["clone", "-q", "remote.git", "b"]).unwrap();
         config(&b);
         Some(Machines {
@@ -1159,7 +1511,7 @@ mod tests {
         let Some(m) = machines() else { return };
         let s = snapshot(&m.a, &m.info).unwrap();
         assert!(s.remote.has_upstream && s.outgoing.is_empty() && s.changes.is_empty());
-        assert_eq!(push(&m.a).unwrap(), 0, "nothing left to send");
+        assert_eq!(push(&m.a, &ctl()).unwrap(), 0, "nothing left to send");
 
         write(&m.a, "dir/new.md", "new\n");
         let s = snapshot(&m.a, &m.info).unwrap();
@@ -1172,18 +1524,18 @@ mod tests {
         assert_eq!(s.outgoing_files[0].kind, ChangeKind::Added);
         assert_eq!(s.commits[0].subject, "add new");
         assert!(s.outgoing.contains(&s.commits[0].sha));
-        assert_eq!(push(&m.a).unwrap(), 1);
+        assert_eq!(push(&m.a, &ctl()).unwrap(), 1);
 
         // b only learns about it with a fetch, which changes no file.
         assert!(snapshot(&m.b, &m.info).unwrap().incoming.is_empty());
-        assert_eq!(fetch(&m.b).unwrap(), 1);
+        assert_eq!(fetch(&m.b, &ctl()).unwrap(), 1);
         let s = snapshot(&m.b, &m.info).unwrap();
         assert_eq!(s.incoming.len(), 1);
         assert_eq!(s.incoming_files[0].path, "dir/new.md");
         assert!(!m.b.join("dir/new.md").exists());
-        assert_eq!(pull(&m.b).unwrap(), 1);
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
         assert_eq!(read(&m.b, "dir/new.md"), "new\n");
-        assert_eq!(pull(&m.b).unwrap(), 0);
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 0);
     }
 
     #[test]
@@ -1191,20 +1543,20 @@ mod tests {
         let Some(m) = machines() else { return };
         write(&m.a, "from-a.md", "a\n");
         save(&m.a, &m.info, "a");
-        push(&m.a).unwrap();
+        push(&m.a, &ctl()).unwrap();
         write(&m.b, "from-b.md", "b\n");
         save(&m.b, &m.info, "b");
-        let e = push(&m.b).unwrap_err().to_string();
+        let e = push(&m.b, &ctl()).unwrap_err().to_string();
         assert!(e.contains("fais d'abord un pull"), "{e}");
 
         write(&m.b, "later.md", "b\n");
-        let r = execute(SyncOp::Sync, &m.b, &m.info, "sync").unwrap();
+        let r = sync(&m.b, &m.info).unwrap();
         assert_eq!((r.committed, r.received), (1, 1));
         assert_eq!(r.sent, 3, "two commits and the merge");
         let s = snapshot(&m.b, &m.info).unwrap();
         assert_eq!(s.commits[0].parents.len(), 2);
         assert!(s.rows.iter().any(|r| r.lane == 1), "the branch is drawn");
-        assert_eq!(pull(&m.a).unwrap(), 3);
+        assert_eq!(pull(&m.a, &ctl()).unwrap(), 3);
         assert!(m.a.join("from-b.md").exists());
     }
 
@@ -1213,16 +1565,16 @@ mod tests {
         let Some(m) = machines() else { return };
         write(&m.a, "note.md", "from a\n");
         save(&m.a, &m.info, "a");
-        push(&m.a).unwrap();
+        push(&m.a, &ctl()).unwrap();
         write(&m.b, "note.md", "from b\n");
         save(&m.b, &m.info, "b");
         // An edit of another note, not committed.
         write(&m.b, "draft.md", "draft\n");
-        let e = pull(&m.b).unwrap_err().to_string();
+        let e = pull(&m.b, &ctl()).unwrap_err().to_string();
         assert!(e.contains("note.md") && e.contains("annulé"), "{e}");
         assert_eq!(read(&m.b, "note.md"), "from b\n");
         assert_eq!(read(&m.b, "draft.md"), "draft\n");
-        assert!(!merge_in_progress(&m.b));
+        assert_eq!(unfinished(&m.b).unwrap(), None);
         let s = snapshot(&m.b, &m.info).unwrap();
         assert_eq!((s.outgoing.len(), s.incoming.len()), (1, 1));
     }
@@ -1232,9 +1584,9 @@ mod tests {
         let Some(m) = machines() else { return };
         write(&m.a, "note.md", "from a\n");
         save(&m.a, &m.info, "a");
-        push(&m.a).unwrap();
+        push(&m.a, &ctl()).unwrap();
         write(&m.b, "note.md", "not committed\n");
-        let e = pull(&m.b).unwrap_err().to_string();
+        let e = pull(&m.b, &ctl()).unwrap_err().to_string();
         assert!(e.contains("fais d'abord un commit"), "{e}");
         assert_eq!(read(&m.b, "note.md"), "not committed\n");
     }
@@ -1244,17 +1596,17 @@ mod tests {
         let Some(m) = machines() else { return };
         write(&m.a, "note.md", "from a\n");
         save(&m.a, &m.info, "a");
-        push(&m.a).unwrap();
+        push(&m.a, &ctl()).unwrap();
         write(&m.b, "note.md", "from b\n");
         save(&m.b, &m.info, "b");
-        fetch(&m.b).unwrap();
+        fetch(&m.b, &ctl()).unwrap();
         let cfg = identity_cfg(&m.b);
         assert!(!run(&m.b, &cfg, &["merge", "origin/main"], None).unwrap().ok);
         let marked = read(&m.b, "note.md");
         assert!(marked.contains("<<<<<<<"));
-        assert!(pull(&m.b).is_err());
-        assert!(execute(SyncOp::Sync, &m.b, &m.info, "sync").is_err());
-        assert!(merge_in_progress(&m.b), "not aborted");
+        assert!(pull(&m.b, &ctl()).is_err());
+        assert!(sync(&m.b, &m.info).is_err());
+        assert!(unfinished(&m.b).unwrap().is_some(), "not aborted");
         assert_eq!(read(&m.b, "note.md"), marked);
         assert_eq!(
             snapshot(&m.b, &m.info).unwrap().changes[0].kind,
@@ -1275,7 +1627,7 @@ mod tests {
         assert!(s.commits.is_empty());
         assert_eq!(s.changes[0].kind, ChangeKind::Untracked);
         assert_eq!(s.remote.name, None);
-        assert!(push(dir.path()).is_err() && pull(dir.path()).is_err());
+        assert!(push(dir.path(), &ctl()).is_err() && pull(dir.path(), &ctl()).is_err());
     }
 
     #[test]
@@ -1287,15 +1639,194 @@ mod tests {
         assert!(files.iter().all(|f| f.kind == ChangeKind::Added));
         write(&m.a, "x.md", "x\n");
         save(&m.a, &m.info, "x");
-        push(&m.a).unwrap();
+        push(&m.a, &ctl()).unwrap();
         write(&m.b, "y.md", "y\n");
         save(&m.b, &m.info, "y");
-        pull(&m.b).unwrap();
+        pull(&m.b, &ctl()).unwrap();
         let merge = snapshot(&m.b, &m.info).unwrap().commits.remove(0);
         assert_eq!(merge.parents.len(), 2);
         let files =
             commit_files(&m.b, &m.info, &merge.sha, Some(merge.parents[0].as_str())).unwrap();
         assert_eq!(files.len(), 1, "what the merge brought: {files:?}");
         assert_eq!(files[0].path, "x.md");
+    }
+
+    /// Lines added and removed, as `+x` / `-x`.
+    fn diff(vault: &Path, file: &FileChange, of: &DiffOf) -> Vec<String> {
+        use crate::git_backup::DiffKind;
+        file_diff(vault, file, of)
+            .unwrap()
+            .into_iter()
+            .filter_map(|l| match l.kind {
+                DiffKind::Added => Some(format!("+{}", l.text)),
+                DiffKind::Removed => Some(format!("-{}", l.text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pull_never_replaces_ignored_files() {
+        for diverged in [false, true] {
+            let Some(m) = machines() else { return };
+            write(&m.a, "private.md", "from a\n");
+            write(&m.a, "dir/x.md", "x\n");
+            save(&m.a, &m.info, "a");
+            push(&m.a, &ctl()).unwrap();
+            write(&m.b, ".git/info/exclude", "private.md\n/dir\n");
+            write(&m.b, "private.md", "secret of b\n");
+            write(&m.b, "dir", "a file\n");
+            if diverged {
+                write(&m.b, "b.md", "b\n");
+                save(&m.b, &m.info, "b");
+            }
+            let e = pull(&m.b, &ctl()).unwrap_err().to_string();
+            assert!(e.contains("private.md") && e.contains("dir/x.md"), "{e}");
+            assert_eq!(read(&m.b, "private.md"), "secret of b\n");
+            assert_eq!(read(&m.b, "dir"), "a file\n");
+            // Out of the way: the pull goes on.
+            std::fs::rename(m.b.join("private.md"), m.b.join("mine.txt")).unwrap();
+            std::fs::remove_file(m.b.join("dir")).unwrap();
+            assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+            assert_eq!(read(&m.b, "private.md"), "from a\n");
+        }
+    }
+
+    #[test]
+    fn a_note_untracked_here_does_not_block_the_next_pull() {
+        let Some(m) = machines() else { return };
+        // "Ignorer dans Git" on b while a goes on.
+        write(&m.b, ".git/info/exclude", "note.md\n");
+        run_ok(&m.b, &[], &["rm", "-q", "--cached", "note.md"]).unwrap();
+        run_ok(&m.b, &identity_cfg(&m.b), &["commit", "-q", "-m", "ignore"]).unwrap();
+        write(&m.a, "other.md", "a\n");
+        save(&m.a, &m.info, "a");
+        push(&m.a, &ctl()).unwrap();
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+        assert_eq!(read(&m.b, "note.md"), "one\n", "kept on disk");
+    }
+
+    #[test]
+    fn conflict_markers_are_never_committed() {
+        let Some(m) = machines() else { return };
+        write(&m.a, "note.md", "from a\n");
+        save(&m.a, &m.info, "a");
+        push(&m.a, &ctl()).unwrap();
+        write(&m.b, "note.md", "from b\n");
+        save(&m.b, &m.info, "b");
+        fetch(&m.b, &ctl()).unwrap();
+        let cfg = identity_cfg(&m.b);
+        for how in [
+            &["merge", "origin/main"][..],
+            &["merge", "--squash", "origin/main"],
+            &["cherry-pick", "origin/main"],
+            &["rebase", "origin/main"],
+        ] {
+            assert!(!run(&m.b, &cfg, how, None).unwrap().ok, "{how:?} conflicts");
+            assert!(read(&m.b, "note.md").contains("<<<<<<<"));
+            assert!(backup(&m.b, &m.info, "x").is_err(), "{how:?}");
+            assert!(sync(&m.b, &m.info).is_err(), "{how:?}");
+            assert!(snapshot(&m.b, &m.info).unwrap().blocked.is_some());
+            if how[0] == "rebase" {
+                run_ok(&m.b, &[], &["rebase", "--abort"]).unwrap();
+            } else {
+                run_ok(&m.b, &[], &["reset", "-q", "--hard"]).unwrap();
+            }
+            assert_eq!(unfinished(&m.b).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn differences_belong_to_the_file_that_was_clicked() {
+        let Some(m) = machines() else { return };
+        write(&m.a, "note.md", "from a\n");
+        save(&m.a, &m.info, "a");
+        push(&m.a, &ctl()).unwrap();
+        fetch(&m.b, &ctl()).unwrap();
+        write(&m.b, "mine.md", "mine\n");
+        save(&m.b, &m.info, "b");
+        write(&m.b, "note.md", "edited\n");
+        let s = snapshot(&m.b, &m.info).unwrap();
+        let d = |f: &FileChange, of: &DiffOf| diff(&m.b, f, of);
+        assert_eq!(
+            d(&s.incoming_files[0], &DiffOf::Incoming),
+            ["-one", "+from a"]
+        );
+        assert_eq!(d(&s.outgoing_files[0], &DiffOf::Outgoing), ["+mine"]);
+        assert_eq!(d(&s.changes[0], &DiffOf::Worktree), ["-one", "+edited"]);
+        let c = s.commits.iter().find(|c| c.subject == "a").unwrap();
+        let of = DiffOf::Commit {
+            sha: c.sha.clone(),
+            parent: c.parents.first().cloned(),
+        };
+        let files = commit_files(&m.b, &m.info, &c.sha, Some(c.parents[0].as_str())).unwrap();
+        assert_eq!(d(&files[0], &of), ["-one", "+from a"]);
+        // Deleted, and renamed.
+        run_ok(&m.b, &[], &["checkout", "-q", "note.md"]).unwrap();
+        std::fs::remove_file(m.b.join("mine.md")).unwrap();
+        run_ok(&m.b, &[], &["mv", "note.md", "moved.md"]).unwrap();
+        for f in snapshot(&m.b, &m.info).unwrap().changes {
+            match f.kind {
+                ChangeKind::Deleted => assert_eq!(d(&f, &DiffOf::Worktree), ["-mine"]),
+                ChangeKind::Renamed => assert!(d(&f, &DiffOf::Worktree).is_empty()),
+                k => panic!("{k:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_tag_named_like_the_branch_changes_nothing() {
+        let Some(m) = machines() else { return };
+        run_ok(&m.b, &[], &["tag", "main"]).unwrap();
+        write(&m.a, "x.md", "x\n");
+        save(&m.a, &m.info, "x");
+        push(&m.a, &ctl()).unwrap();
+        assert_eq!(remote_of(&m.b).unwrap().branch.as_deref(), Some("main"));
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_branch_the_clone_does_not_follow_is_fetched() {
+        let Some(m) = machines() else { return };
+        run_ok(&m.a, &[], &["switch", "-q", "-c", "other"]).unwrap();
+        write(&m.a, "x.md", "x\n");
+        save(&m.a, &m.info, "x");
+        push(&m.a, &ctl()).unwrap();
+        let only = "+refs/heads/main:refs/remotes/origin/main";
+        run_ok(&m.b, &[], &["config", "remote.origin.fetch", only]).unwrap();
+        run_ok(&m.b, &[], &["switch", "-q", "-c", "other"]).unwrap();
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
+        assert!(m.b.join("x.md").exists());
+        // Not on the remote at all: nothing to receive, no error.
+        run_ok(&m.b, &[], &["switch", "-q", "-c", "new"]).unwrap();
+        assert_eq!(pull(&m.b, &ctl()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_silent_remote_can_be_cancelled() {
+        let Some(m) = machines() else { return };
+        // Accepts connections and never answers.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("git://{}/x", server.local_addr().unwrap());
+        run_ok(&m.b, &[], &["config", "remote.origin.url", &url]).unwrap();
+        let control = ctl();
+        let cancel = control.cancel.clone();
+        let start = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let e = fetch(&m.b, &control).unwrap_err().to_string();
+        assert!(e.contains("annulée"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn passwords_are_not_shown() {
+        assert_eq!(
+            without_password("https://me:tok@h.x/a/b"),
+            "https://h.x/a/b"
+        );
+        assert_eq!(without_password("git@h.x:a/b.git"), "git@h.x:a/b.git");
     }
 }

@@ -356,7 +356,7 @@ fn source_control_panel_shows_changes_and_pushes_them() {
     git_backup::init_repo(dir.path()).expect("init");
     let url = remote.path().to_string_lossy().into_owned();
     crate::git_sync::add_remote(dir.path(), &url).expect("remote");
-    crate::git_sync::push(dir.path()).expect("first push");
+    crate::git_sync::push(dir.path(), &Default::default()).expect("first push");
     std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
     std::fs::write(dir.path().join("sub/new.md"), "new\n").expect("write");
     std::fs::write(dir.path().join("a.md"), "# A\nv2\n").expect("write");
@@ -411,9 +411,11 @@ fn source_control_panel_shows_changes_and_pushes_them() {
     );
     let s = app.state.as_mut().expect("vault");
     let file = s.git.sync.files[&commit.sha].as_ref().expect("files")[0].clone();
-    s.git_open_file(&file, true, Some(&commit.sha));
+    let parent = commit.parents.first().cloned();
+    let sha = commit.sha.clone();
+    s.git_show_diff(file, crate::git_sync::DiffOf::Commit { sha, parent });
     let texts = wait_for(&mut app, &ctx, "diff of the file", |s| {
-        s.git.history.version.is_some()
+        s.git.sync.diff.as_ref().is_some_and(|d| d.lines.is_some())
     });
     assert!(find(&texts, "+ v2").is_some(), "{texts:?}");
     assert!(find(&texts, "- v1").is_some(), "{texts:?}");
@@ -429,4 +431,47 @@ fn source_control_panel_shows_changes_and_pushes_them() {
                 .is_some_and(|s| s.outgoing.is_empty())
     });
     assert_eq!(app.state.as_ref().expect("vault").git.sync.error, None);
+}
+
+#[test]
+fn an_edit_typed_during_a_pull_never_replaces_what_was_received() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    let on_disk = || std::fs::read_to_string(dir.path().join("a.md")).expect("read");
+    let edit = |s: &mut AppState, text: &str| {
+        s.buffers.get_mut(&a).expect("buffer").text = text.into();
+        s.buffer_edited(&a);
+    };
+    edit(s, "# A\ntyped\n");
+    // A merge is rewriting the vault: nothing is saved, nothing is lost.
+    let gate = s.git.gate.clone();
+    let merging = gate.lock().expect("gate");
+    s.tick(1000.0);
+    assert_eq!(on_disk(), "# A\nv1\n");
+    assert!(s.buffers[&a].is_dirty());
+    std::fs::write(dir.path().join("a.md"), "# A\nreceived\n").expect("write");
+    drop(merging);
+    // Autosave comes before the watcher has said anything.
+    s.tick(2000.0);
+    assert_eq!(on_disk(), "# A\nreceived\n");
+    let b = &s.buffers[&a];
+    assert_eq!(b.text, "# A\ntyped\n");
+    assert_eq!(b.conflict.as_deref(), Some("# A\nreceived\n"));
+}
+
+#[test]
+fn closing_the_app_prevents_a_later_merge() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    s.buffers.get_mut(&a).expect("buffer").text = "# A\nlast words\n".into();
+    s.shutdown();
+    let text = std::fs::read_to_string(dir.path().join("a.md")).expect("read");
+    assert_eq!(text, "# A\nlast words\n");
+    assert!(*s.git.gate.lock().expect("gate"));
 }

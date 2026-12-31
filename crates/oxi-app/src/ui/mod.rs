@@ -891,6 +891,7 @@ impl OxinoteApp {
         }
         settings_ui::show(&ctx, state);
         git_ui::dialogs(&ctx, state);
+        git_tree::diff_window(&ctx, state);
         groups::drag_preview(&ctx);
         toasts(&ctx, state);
 

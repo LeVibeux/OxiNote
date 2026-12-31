@@ -10,8 +10,10 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use oxi_core::NotePath;
 use serde::{Deserialize, Serialize};
@@ -131,8 +133,8 @@ impl std::fmt::Display for GitError {
 
 pub(crate) struct Out {
     pub ok: bool,
-    code: Option<i32>,
-    stdout: Vec<u8>,
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
     pub stderr: String,
 }
 
@@ -151,13 +153,16 @@ impl Out {
     }
 }
 
-/// Run `git -C dir [-c cfg]... args`, optionally feeding `stdin`.
-pub(crate) fn run(
-    dir: &Path,
-    cfg: &[String],
-    args: &[&str],
-    stdin: Option<Vec<u8>>,
-) -> Result<Out, GitError> {
+fn spawn_error(e: std::io::Error) -> GitError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        GitError::Missing
+    } else {
+        GitError::Failed(e.to_string())
+    }
+}
+
+/// `git -C dir [-c cfg]... args` with piped outputs and no terminal.
+fn command(dir: &Path, cfg: &[String], args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     // `check-ignore` does not accept pathspec magic.
     if args.first() != Some(&"check-ignore") {
@@ -173,25 +178,121 @@ pub(crate) fn run(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    cmd
+}
+
+fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            GitError::Missing
-        } else {
-            GitError::Failed(e.to_string())
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Like [`run`] for a command that may hang: it is stopped, with its
+/// children (ssh, https helper), after `limit` or when `cancel` is set.
+pub(crate) fn run_limited(
+    dir: &Path,
+    cfg: &[String],
+    args: &[&str],
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> Result<Out, GitError> {
+    fn read(mut from: impl std::io::Read + Send + 'static) -> Receiver<Vec<u8>> {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut data = Vec::new();
+            let _ = from.read_to_end(&mut data);
+            let _ = tx.send(data);
+        });
+        rx
+    }
+    let mut cmd = command(dir, cfg, args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(spawn_error)?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(GitError::Failed("git : sortie indisponible".into()));
+    };
+    let (stdout, stderr) = (read(stdout), read(stderr));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| GitError::Failed(e.to_string()))?
+        {
+            break status;
         }
-    })?;
+        let cancelled = cancel.load(Ordering::SeqCst);
+        if cancelled || start.elapsed() > limit {
+            stop(&mut child);
+            return Err(GitError::Failed(if cancelled {
+                "Opération annulée.".into()
+            } else {
+                "Le distant ne répond pas : opération abandonnée.".into()
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    // A helper that outlives git may keep the pipes open: do not wait long.
+    let wait = Duration::from_secs(2);
+    let stderr = stderr.recv_timeout(wait).unwrap_or_default();
+    Ok(Out {
+        ok: status.success(),
+        code: status.code(),
+        stdout: stdout.recv_timeout(wait).unwrap_or_default(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Stop a command and its children; gently first, so that git removes its
+/// lock files.
+fn stop(child: &mut Child) {
+    let mut kill = if cfg!(windows) {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
+        c
+    } else {
+        let mut c = Command::new("kill");
+        c.args(["-TERM", "--", &format!("-{}", child.id())]);
+        c
+    };
+    kill.stdout(Stdio::null()).stderr(Stdio::null());
+    hide_console(&mut kill);
+    let _ = kill.status();
+    for _ in 0..40 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run `git -C dir [-c cfg]... args`, optionally feeding `stdin`.
+pub(crate) fn run(
+    dir: &Path,
+    cfg: &[String],
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+) -> Result<Out, GitError> {
+    let mut cmd = command(dir, cfg, args);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn().map_err(spawn_error)?;
     // Feed stdin from another thread so a full stdout pipe cannot deadlock.
     let writer = stdin.and_then(|data| {
         child.stdin.take().map(|mut s| {
@@ -334,6 +435,38 @@ pub enum BackupOutcome {
     },
 }
 
+/// Why nothing must be committed or merged now: a merge, a rebase... is not
+/// finished. The notes may hold conflict markers then.
+pub(crate) fn unfinished(vault: &Path) -> Result<Option<String>, GitError> {
+    let steps = [
+        ("MERGE_HEAD", "Une fusion"),
+        ("CHERRY_PICK_HEAD", "Un cherry-pick"),
+        ("REVERT_HEAD", "Un revert"),
+        ("rebase-merge", "Un rebase"),
+        ("rebase-apply", "Un rebase"),
+    ];
+    let mut args = vec!["rev-parse"];
+    for (file, _) in &steps {
+        args.extend(["--git-path", file]);
+    }
+    let paths = run_ok(vault, &[], &args)?.text();
+    let what = paths
+        .lines()
+        .zip(&steps)
+        .find(|(p, _)| vault.join(p).exists())
+        .map(|(_, (_, what))| *what);
+    if let Some(what) = what {
+        return Ok(Some(format!(
+            "{what} est en cours dans ce dépôt : termine l'opération avec un outil Git."
+        )));
+    }
+    // `stash pop`, `merge --squash`: conflicts without a state file.
+    let unmerged = run_ok(vault, &[], &["ls-files", "-u", "-z"])?;
+    Ok((!unmerged.stdout.is_empty()).then(|| {
+        "Des fichiers sont en conflit dans ce dépôt : résous-les avec un outil Git.".into()
+    }))
+}
+
 /// Stage and commit every change of the vault. Does nothing (no empty
 /// commit) when there is no change.
 pub fn backup(vault: &Path, info: &RepoInfo, template: &str) -> Result<BackupOutcome, GitError> {
@@ -343,6 +476,9 @@ pub fn backup(vault: &Path, info: &RepoInfo, template: &str) -> Result<BackupOut
     let n = status_count(vault)?;
     if n == 0 {
         return Ok(BackupOutcome::Nothing);
+    }
+    if let Some(why) = unfinished(vault)? {
+        return Err(GitError::Failed(why));
     }
     run_ok(vault, &[], &["add", "-A", "--", "."])?;
     let message = render_message(template, &now_date_string(), n);
@@ -865,8 +1001,6 @@ pub struct History {
     pub diff: Option<(u64, Vec<DiffLine>)>,
     stamp: u64,
     asked: Option<(NotePath, u64)>,
-    /// Commit to select once the history of this note is loaded.
-    wanted: Option<(NotePath, String)>,
 }
 
 pub(crate) enum Msg {
@@ -937,6 +1071,8 @@ pub struct GitService {
     pub history: History,
     pub confirm: Option<GitConfirm>,
     pub sync: crate::git_sync::SyncState,
+    /// Held while the files of the vault are being written.
+    pub(crate) gate: crate::git_sync::Gate,
     next_status: f64,
     next_backup: f64,
     tx: Sender<Msg>,
@@ -973,6 +1109,7 @@ impl Default for GitService {
             history: History::default(),
             confirm: None,
             sync: crate::git_sync::SyncState::default(),
+            gate: crate::git_sync::Gate::default(),
             next_status: 0.0,
             next_backup: 0.0,
             tx,
@@ -1308,6 +1445,7 @@ impl AppState {
                         self.git.touch();
                         if manual {
                             self.git.sync.message.clear();
+                            self.git.sync.error = None;
                             self.info(format!(
                                 "Sauvegarde Git {sha} : {files} modification(s) ({message})"
                             ));
@@ -1319,6 +1457,10 @@ impl AppState {
                         if manual {
                             self.info("Dépôt occupé, nouvelle tentative dans 30 s.");
                         }
+                    }
+                    Err(e) if manual => {
+                        self.git.sync.error = Some(e.to_string());
+                        self.error(format!("Git : {e}"));
                     }
                     Err(e) => self.git_report(e),
                 }
@@ -1357,12 +1499,7 @@ impl AppState {
                         self.git.history.version = None;
                         self.git.history.diff = None;
                         if !self.git.history.entries.is_empty() {
-                            let h = &mut self.git.history;
-                            let wanted = h.wanted.take().filter(|w| w.0 == path);
-                            let index = wanted
-                                .and_then(|(_, sha)| h.entries.iter().position(|c| c.sha == sha))
-                                .unwrap_or(0);
-                            self.git_select_commit(index);
+                            self.git_select_commit(0);
                         }
                     }
                     Err(e) => self.git.history.error = Some(e.to_string()),
@@ -1559,23 +1696,6 @@ impl AppState {
                 "Le vault n'est pas un dépôt Git : initialise-le dans Réglages > Sauvegarde (Git).",
             );
         }
-    }
-
-    /// Show in the history of `path` what commit `sha` changed, or else the
-    /// changes since the last commit.
-    pub(crate) fn git_show_version(&mut self, path: &NotePath, sha: Option<&str>) {
-        let stamp = self.git.stamp();
-        let h = &mut self.git.history;
-        h.against_previous = sha.is_some();
-        let loaded = !h.loading && h.asked.as_ref() == Some(&(path.clone(), stamp));
-        if !loaded {
-            h.wanted = sha.map(|s| (path.clone(), s.to_string()));
-            return;
-        }
-        let index = sha
-            .and_then(|s| h.entries.iter().position(|c| c.sha == s))
-            .unwrap_or(0);
-        self.git_select_commit(index);
     }
 
     /// Confirmed: replace the buffer of `path` by an old version, whatever
