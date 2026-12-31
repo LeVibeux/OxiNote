@@ -117,6 +117,13 @@ impl TryFrom<&str> for NotePath {
     }
 }
 
+impl std::str::FromStr for NotePath {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
 impl From<NotePath> for String {
     fn from(value: NotePath) -> Self {
         value.0
