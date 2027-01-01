@@ -22,6 +22,8 @@ pub enum LeftPane {
     /// "All properties" view.
     Properties,
     Bookmarks,
+    /// Git source control: changes, commit graph, pull / push.
+    Git,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

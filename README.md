@@ -33,6 +33,21 @@ même version (`v0.1.0`, ou `v0.1.0-rc.1` pour une pré-release), ou poussez un 
 `vX.Y.Z`. Le workflow `.github/workflows/release.yml` vérifie la version, compile et
 publie la release.
 
+## Contrôle de source (Git)
+
+L'icône de branche de la barre latérale gauche ouvre le contrôle de source du vault :
+
+- **Modifications** : fichiers changés depuis le dernier commit, en arbre (`U` nouveau,
+  `M` modifié, `D` supprimé, `R` renommé). Un clic montre les différences.
+- **À recevoir / À envoyer** : fichiers concernés par le prochain pull et le prochain push.
+- **Commits** : graphe des branches. Un cercle vide marque un commit présent d'un seul côté
+  (`↑` à envoyer, `↓` à recevoir) ; un clic liste ses fichiers.
+
+*Synchroniser* enchaîne commit, pull et push. Le réseau n'est utilisé qu'à la demande, un push
+n'est jamais forcé, et un pull qui créerait un conflit ou remplacerait un fichier ignoré ne
+change rien. Tant qu'une fusion est inachevée, OxiNote ne fait aucun commit. L'authentification est celle de
+Git sur la machine (clé SSH ou gestionnaire d'identifiants).
+
 ## Développement
 
 ```sh

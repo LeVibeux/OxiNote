@@ -12,8 +12,8 @@ use super::theme::Palette;
 use super::{Action, icons};
 use crate::commands::Command;
 use crate::git_backup::{
-    Availability, DiffKind, GitConfirm, Preset, diff_lines, format_timestamp, preset_active,
-    relative_time, unix_now,
+    Availability, DiffKind, DiffLine, GitConfirm, Preset, diff_lines, format_timestamp,
+    preset_active, relative_time, unix_now,
 };
 use crate::state::AppState;
 use crate::ws_commands::WsCommand;
@@ -36,7 +36,7 @@ pub fn apply(state: &mut AppState, action: GitAction) {
     }
 }
 
-fn green(ui: &egui::Ui) -> Color32 {
+pub(super) fn green(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(0x4c, 0xc3, 0x71)
     } else {
@@ -44,7 +44,7 @@ fn green(ui: &egui::Ui) -> Color32 {
     }
 }
 
-fn red(ui: &egui::Ui) -> Color32 {
+pub(super) fn red(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(0xf0, 0x6c, 0x76)
     } else {
@@ -52,7 +52,7 @@ fn red(ui: &egui::Ui) -> Color32 {
     }
 }
 
-fn warning_color() -> Color32 {
+pub(super) fn warning_color() -> Color32 {
     Color32::from_rgb(0xe0, 0x9a, 0x2b)
 }
 
@@ -97,7 +97,7 @@ pub fn settings_page(ui: &mut egui::Ui, state: &mut AppState) {
         ui.label(
             RichText::new(
                 "Ce vault n'est pas encore un dépôt Git. L'initialisation crée un dépôt local \
-                 (sans serveur distant), un .gitignore adapté à Obsidian et un premier commit.",
+                 (un dépôt distant peut être ajouté ensuite), un .gitignore adapté à Obsidian et un premier commit.",
             )
             .color(pal.muted),
         );
@@ -495,9 +495,15 @@ pub fn history_pane(ui: &mut egui::Ui, state: &mut AppState, path: &NotePath) {
         ui.label(RichText::new("Aucune différence.").color(pal.muted));
         return;
     }
+    draw_diff(ui, "git-history-diff", lines);
+}
+
+/// Coloured lines of a diff, scrollable.
+pub(super) fn draw_diff(ui: &mut egui::Ui, id: &str, lines: &[DiffLine]) {
+    let pal = Palette::of(ui.ctx());
     let (add_fg, del_fg) = (green(ui), red(ui));
     egui::ScrollArea::both()
-        .id_salt("git-history-diff")
+        .id_salt(id)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -540,7 +546,8 @@ pub fn dialogs(ctx: &egui::Context, state: &mut AppState) {
             format!(
                 "« {path} » est déjà suivi par Git. Le retirer de l'index (git rm --cached) ? \
                  {} reste sur le disque ; il n'apparaîtra plus dans les prochains commits \
-                 (l'historique garde ses anciennes versions).",
+                 (l'historique garde ses anciennes versions). Si le vault est synchronisé avec \
+                 un dépôt distant, il sera supprimé des autres machines à leur prochain pull.",
                 if *is_dir { "Le dossier" } else { "Le fichier" }
             ),
             "Retirer de l'index".to_string(),

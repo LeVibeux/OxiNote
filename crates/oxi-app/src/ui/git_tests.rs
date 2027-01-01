@@ -330,3 +330,232 @@ fn status_bar_git_item_does_not_overlap_and_is_hidden_without_a_repo() {
         }
     }
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .status()
+        .expect("run git")
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn source_control_panel_shows_changes_and_pushes_them() {
+    if !git_available() {
+        eprintln!("git absent: test ignoré");
+        return;
+    }
+    let dir = vault_dir();
+    let remote = tempfile::tempdir().expect("tempdir");
+    git(remote.path(), &["init", "-q", "--bare"]);
+    git_backup::init_repo(dir.path()).expect("init");
+    let url = remote.path().to_string_lossy().into_owned();
+    crate::git_sync::add_remote(dir.path(), &url).expect("remote");
+    crate::git_sync::push(dir.path(), &Default::default()).expect("first push");
+    std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+    std::fs::write(dir.path().join("sub/new.md"), "new\n").expect("write");
+    std::fs::write(dir.path().join("a.md"), "# A\nv2\n").expect("write");
+
+    let mut app = app_on(dir.path());
+    let ctx = egui::Context::default();
+    app.state.as_mut().expect("vault").git_open_source_control();
+    let texts = wait_for(&mut app, &ctx, "snapshot", |s| s.git.sync.snap.is_some());
+    for t in [
+        "Modifications (2)",
+        "a.md",
+        "sub",
+        "new.md",
+        "Initial backup",
+    ] {
+        assert!(find(&texts, t).is_some(), "{t} in {texts:?}");
+    }
+    assert!(find(&texts, "À envoyer").is_none(), "{texts:?}");
+
+    // Commit with the typed message: it becomes a commit to push.
+    app.state.as_mut().expect("vault").git.sync.message = "mon message".into();
+    let button = find(&texts, "Commit").expect("commit button");
+    click_at(&mut app, &ctx, button.center());
+    let texts = wait_for(&mut app, &ctx, "commit", |s| {
+        s.git
+            .sync
+            .snap
+            .as_ref()
+            .is_some_and(|s| s.outgoing.len() == 1)
+    });
+    assert!(find(&texts, "mon message").is_some(), "{texts:?}");
+    assert!(find(&texts, "À envoyer (1 commit(s))").is_some());
+    assert!(
+        app.state
+            .as_ref()
+            .expect("vault")
+            .git
+            .sync
+            .message
+            .is_empty()
+    );
+
+    // Unfold it: its files are listed; one of them opens with its diff.
+    let s = app.state.as_mut().expect("vault");
+    let commit = s.git.sync.snap.as_ref().expect("snapshot").commits[0].clone();
+    s.git_toggle_commit(&commit);
+    wait_for(
+        &mut app,
+        &ctx,
+        "files of the commit",
+        |s| matches!(s.git.sync.files.get(&commit.sha), Some(Some(f)) if f.len() == 2),
+    );
+    let s = app.state.as_mut().expect("vault");
+    let file = s.git.sync.files[&commit.sha].as_ref().expect("files")[0].clone();
+    let parent = commit.parents.first().cloned();
+    let sha = commit.sha.clone();
+    s.git_show_diff(file, crate::git_sync::DiffOf::Commit { sha, parent });
+    let texts = wait_for(&mut app, &ctx, "diff of the file", |s| {
+        s.git.sync.diff.as_ref().is_some_and(|d| d.lines.is_some())
+    });
+    assert!(find(&texts, "+ v2").is_some(), "{texts:?}");
+    assert!(find(&texts, "- v1").is_some(), "{texts:?}");
+
+    let s = app.state.as_mut().expect("vault");
+    s.git_sync(crate::git_sync::SyncOp::Push);
+    wait_for(&mut app, &ctx, "push", |s| {
+        s.git.sync.op.is_none()
+            && s.git
+                .sync
+                .snap
+                .as_ref()
+                .is_some_and(|s| s.outgoing.is_empty())
+    });
+    assert_eq!(app.state.as_ref().expect("vault").git.sync.error, None);
+}
+
+#[test]
+fn an_edit_typed_during_a_pull_never_replaces_what_was_received() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    let on_disk = || std::fs::read_to_string(dir.path().join("a.md")).expect("read");
+    let edit = |s: &mut AppState, text: &str| {
+        s.buffers.get_mut(&a).expect("buffer").text = text.into();
+        s.buffer_edited(&a);
+    };
+    edit(s, "# A\ntyped\n");
+    // A merge is rewriting the vault: nothing is saved, nothing is lost.
+    let gate = s.git.gate.clone();
+    let merging = gate.lock().expect("gate");
+    s.tick(1000.0);
+    assert_eq!(on_disk(), "# A\nv1\n");
+    assert!(s.buffers[&a].is_dirty());
+    std::fs::write(dir.path().join("a.md"), "# A\nreceived\n").expect("write");
+    drop(merging);
+    // Autosave comes before the watcher has said anything.
+    s.tick(2000.0);
+    assert_eq!(on_disk(), "# A\nreceived\n");
+    let b = &s.buffers[&a];
+    assert_eq!(b.text, "# A\ntyped\n");
+    assert_eq!(b.conflict.as_deref(), Some("# A\nreceived\n"));
+}
+
+#[test]
+fn closing_the_app_prevents_a_later_merge() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    s.buffers.get_mut(&a).expect("buffer").text = "# A\nlast words\n".into();
+    s.shutdown();
+    let text = std::fs::read_to_string(dir.path().join("a.md")).expect("read");
+    assert_eq!(text, "# A\nlast words\n");
+    assert!(*s.git.gate.lock().expect("gate"));
+}
+
+/// Contents of the notes written beside `a.md` when the app closed.
+fn conflict_copies(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.to_string_lossy().contains("a (conflit "))
+        .map(|p| std::fs::read_to_string(p).expect("read"))
+        .collect()
+}
+
+#[test]
+fn closing_never_loses_typed_text() {
+    // How the file changed: before the watcher says so, with the conflict
+    // already shown, with its tab closed, to something that is not text.
+    for case in ["unseen", "shown", "closed tab", "binary"] {
+        let dir = vault_dir();
+        let mut app = app_on(dir.path());
+        let a = oxi_core::NotePath::new("a.md").expect("path");
+        let s = app.state.as_mut().expect("vault");
+        s.open(&a, OpenIn::CurrentTab);
+        s.buffers.get_mut(&a).expect("buffer").text = "# A\ntyped\n".into();
+        s.buffer_edited(&a);
+        let external: &[u8] = if case == "binary" {
+            b"caf\xe9\n"
+        } else {
+            b"external\n"
+        };
+        std::fs::write(dir.path().join("a.md"), external).expect("write");
+        if case == "shown" || case == "closed tab" {
+            assert!(!s.save(&a), "{case}: refused");
+            assert!(s.buffers[&a].conflict.is_some());
+        }
+        if case == "closed tab" {
+            let i = s
+                .tabs
+                .iter()
+                .position(|t| t.note().is_some_and(|n| n.path == a))
+                .expect("tab");
+            s.close_tab(i);
+        }
+        s.shutdown();
+        let disk = std::fs::read(dir.path().join("a.md")).expect("read");
+        assert_eq!(disk, external, "{case}");
+        assert_eq!(conflict_copies(dir.path()), ["# A\ntyped\n"], "{case}");
+    }
+}
+
+#[test]
+fn closing_without_a_conflict_writes_no_copy() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    s.buffers.get_mut(&a).expect("buffer").text = "# A\ntyped\n".into();
+    s.shutdown();
+    assert!(conflict_copies(dir.path()).is_empty());
+}
+
+#[test]
+fn closing_during_a_merge_keeps_both_texts() {
+    let dir = vault_dir();
+    let mut app = app_on(dir.path());
+    let a = oxi_core::NotePath::new("a.md").expect("path");
+    let s = app.state.as_mut().expect("vault");
+    s.open(&a, OpenIn::CurrentTab);
+    s.buffers.get_mut(&a).expect("buffer").text = "# A\ntyped\n".into();
+    let gate = s.git.gate.clone();
+    let file = dir.path().join("a.md");
+    let (ready, started) = std::sync::mpsc::channel();
+    let merge = std::thread::spawn(move || {
+        let _files = gate.lock().expect("gate");
+        ready.send(()).expect("send");
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::write(file, "received\n").expect("write");
+    });
+    started.recv().expect("merge started");
+    s.shutdown();
+    merge.join().expect("merge");
+    let disk = std::fs::read_to_string(dir.path().join("a.md")).expect("read");
+    assert_eq!(disk, "received\n");
+    assert_eq!(conflict_copies(dir.path()), ["# A\ntyped\n"]);
+}

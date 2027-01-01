@@ -21,6 +21,7 @@ mod editor;
 mod explorer;
 mod fake;
 mod git_backup;
+mod git_sync;
 mod graph_model;
 mod highlight;
 mod hotkeys;
@@ -119,6 +120,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     "tags" => LeftPane::Tags,
                     "properties" => LeftPane::Properties,
                     "bookmarks" => LeftPane::Bookmarks,
+                    "git" => LeftPane::Git,
                     _ => LeftPane::Files,
                 });
             }

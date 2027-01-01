@@ -32,10 +32,14 @@ pub enum WsCommand {
     CopyPath,
     GitBackupNow,
     GitOpenHistory,
+    GitOpenSourceControl,
+    GitSync,
+    GitPull,
+    GitPush,
 }
 
 impl WsCommand {
-    pub const ALL: [WsCommand; 23] = [
+    pub const ALL: [WsCommand; 27] = [
         WsCommand::SplitRight,
         WsCommand::SplitDown,
         WsCommand::TogglePin,
@@ -59,6 +63,10 @@ impl WsCommand {
         WsCommand::CopyPath,
         WsCommand::GitBackupNow,
         WsCommand::GitOpenHistory,
+        WsCommand::GitOpenSourceControl,
+        WsCommand::GitSync,
+        WsCommand::GitPull,
+        WsCommand::GitPush,
     ];
 
     pub fn name(self) -> &'static str {
@@ -87,6 +95,10 @@ impl WsCommand {
             CopyPath => "Copy file path",
             GitBackupNow => "Git : sauvegarder maintenant",
             GitOpenHistory => "Git : ouvrir l'historique de la note",
+            GitOpenSourceControl => "Git : ouvrir le contrôle de source",
+            GitSync => "Git : synchroniser (commit, pull, push)",
+            GitPull => "Git : pull",
+            GitPush => "Git : push",
         }
     }
 
@@ -117,6 +129,10 @@ impl WsCommand {
             CopyPath => "workspace:copy-path",
             GitBackupNow => "oxinote:git-backup-now",
             GitOpenHistory => "oxinote:git-open-history",
+            GitOpenSourceControl => "oxinote:git-open-source-control",
+            GitSync => "oxinote:git-sync",
+            GitPull => "oxinote:git-pull",
+            GitPush => "oxinote:git-push",
         }
     }
 

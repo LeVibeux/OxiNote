@@ -10,6 +10,7 @@ mod editor;
 mod explorer_ui;
 #[cfg(test)]
 mod git_tests;
+mod git_tree;
 mod git_ui;
 mod graph;
 mod groups;
@@ -890,6 +891,7 @@ impl OxinoteApp {
         }
         settings_ui::show(&ctx, state);
         git_ui::dialogs(&ctx, state);
+        git_tree::diff_window(&ctx, state);
         groups::drag_preview(&ctx);
         toasts(&ctx, state);
 

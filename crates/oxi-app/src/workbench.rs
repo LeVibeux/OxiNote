@@ -10,6 +10,7 @@ use crate::backend::VaultBackend;
 use crate::bookmarks::{BOOKMARKS_JSON, Bookmark, Bookmarks, now_millis};
 use crate::commands::Command;
 use crate::explorer::{ExplorerState, SortOrder};
+use crate::git_sync::SyncOp;
 use crate::plugins::{CORE_PLUGINS_JSON, CorePlugin, CorePlugins};
 use crate::settings::{LeftPane, RightPane, Settings};
 use crate::state::{AppState, FsTarget, GraphTab, NoteTab, OpenIn, Tab, TabContent, ViewMode};
@@ -205,6 +206,7 @@ fn left_pane_name(p: LeftPane) -> &'static str {
         LeftPane::Tags => "tag",
         LeftPane::Bookmarks => "bookmarks",
         LeftPane::Properties => "all-properties",
+        LeftPane::Git => "oxinote-git-source-control",
     }
 }
 
@@ -214,6 +216,7 @@ fn left_pane_from(s: &str) -> LeftPane {
         "tag" => LeftPane::Tags,
         "bookmarks" => LeftPane::Bookmarks,
         "all-properties" => LeftPane::Properties,
+        "oxinote-git-source-control" => LeftPane::Git,
         _ => LeftPane::Files,
     }
 }
@@ -1074,6 +1077,10 @@ impl AppState {
             }
             GitBackupNow => self.git_backup_now(),
             GitOpenHistory => self.git_open_history(),
+            GitOpenSourceControl => self.git_open_source_control(),
+            GitSync => self.git_sync(SyncOp::Sync),
+            GitPull => self.git_sync(SyncOp::Pull),
+            GitPush => self.git_sync(SyncOp::Push),
         }
     }
 }
