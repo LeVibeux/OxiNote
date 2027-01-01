@@ -540,7 +540,11 @@ pub fn snapshot(vault: &Path, info: &RepoInfo) -> Result<Snapshot, GitError> {
         }
     } else if !out.is_empty() && query(vault, &["for-each-ref", "refs/remotes"]).is_none() {
         // Nothing was ever pushed: every file goes.
-        let all = run_ok(vault, &[], &["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
+        let all = run_ok(
+            vault,
+            &[],
+            &["ls-tree", "-r", "-z", "--full-tree", "--name-only", "HEAD"],
+        )?;
         outgoing_files = all
             .text()
             .split('\0')
@@ -920,7 +924,14 @@ fn refuse_overwrites(vault: &Path, tracking: &str, merged: Option<&str>) -> Resu
         let all = run_ok(
             vault,
             &[],
-            &["ls-tree", "-r", "-z", "--name-only", tracking],
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                "--full-tree",
+                "--name-only",
+                tracking,
+            ],
         )?;
         all.text()
             .split('\0')
@@ -1942,5 +1953,63 @@ mod tests {
         std::fs::remove_file(m.b.join("topic/mine.tmp")).unwrap();
         assert_eq!(pull(&m.b, &ctl()).unwrap(), 1);
         assert_eq!(read(&m.b, "topic"), "now a file\n");
+    }
+
+    #[test]
+    fn a_first_pull_in_a_subfolder_replaces_no_ignored_file() {
+        let Some(m) = machines() else { return };
+        write(&m.a, "outer.md", "theirs\n");
+        write(&m.a, "vault/inner.md", "theirs\n");
+        save(&m.a, &m.info, "files");
+        push(&m.a, &ctl()).unwrap();
+        let url = run_ok(&m.a, &[], &["remote", "get-url", "origin"]).unwrap();
+        let branch = run_ok(&m.a, &[], &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        for ignored in ["outer.md", "vault/inner.md"] {
+            // A repository without commits, whose vault is a folder of it.
+            let dir = tempfile::tempdir().unwrap();
+            let top = dir.path();
+            let head = format!("--initial-branch={}", branch.text().trim());
+            run_ok(top, &[], &["init", "-q", &head]).unwrap();
+            run_ok(top, &[], &["config", "core.autocrlf", "false"]).unwrap();
+            run_ok(top, &[], &["remote", "add", "origin", url.text().trim()]).unwrap();
+            write(top, ".git/info/exclude", ignored);
+            write(top, "vault/.keep", "");
+            write(top, ignored, "mine\n");
+            let r = pull(&top.join("vault"), &ctl());
+            assert_eq!(read(top, ignored), "mine\n", "{ignored}: {r:?}");
+            assert!(r.is_err(), "{ignored}");
+            // Out of the way, the same pull works.
+            std::fs::remove_file(top.join(ignored)).unwrap();
+            pull(&top.join("vault"), &ctl()).unwrap();
+            assert_eq!(read(top, ignored), "theirs\n");
+        }
+    }
+
+    #[test]
+    fn a_first_push_from_a_subfolder_lists_every_file() {
+        if git_version().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        init_repo(top).unwrap();
+        config(top);
+        write(top, "outer.md", "1\n");
+        write(top, "vault/inner.md", "1\n");
+        run_ok(top, &[], &["add", "."]).unwrap();
+        let id = ["user.name=t".into(), "user.email=t@example.invalid".into()];
+        run_ok(top, &id, &["commit", "-q", "-m", "files"]).unwrap();
+        add_remote(top, "unused").unwrap();
+        let vault = top.join("vault");
+        let info = crate::git_backup::detect_repo(&vault).unwrap().unwrap();
+        let files: Vec<_> = snapshot(&vault, &info)
+            .unwrap()
+            .outgoing_files
+            .into_iter()
+            .map(|f| (f.repo_path, f.in_vault))
+            .filter(|(p, _)| p.ends_with(".md"))
+            .collect();
+        let expected = [("outer.md".into(), false), ("vault/inner.md".into(), true)];
+        assert_eq!(files, expected);
     }
 }
