@@ -81,7 +81,7 @@ mod tests {
             update(&ctx, scheme.into());
             let mut input = RawInput::default();
             supply_theme(&ctx, &mut input);
-            let _ = ctx.run_ui(input, |_| {});
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
             ctx.theme()
         };
         assert_eq!(frame(ThemeChoice::System, 1), Theme::Dark);
