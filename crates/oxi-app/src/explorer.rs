@@ -98,8 +98,10 @@ pub fn sort_files(files: &mut [Entry], order: SortOrder) {
         name_key(display_name(&a.path)).cmp(&name_key(display_name(&b.path)))
     };
     match order {
-        SortOrder::NameAsc => files.sort_by(by_name),
-        SortOrder::NameDesc => files.sort_by(|a, b| by_name(b, a)),
+        SortOrder::NameAsc => files.sort_by_cached_key(|e| name_key(display_name(&e.path))),
+        SortOrder::NameDesc => {
+            files.sort_by_cached_key(|e| std::cmp::Reverse(name_key(display_name(&e.path))))
+        }
         SortOrder::ModifiedNewest => {
             files.sort_by(|a, b| b.modified.cmp(&a.modified).then(by_name(a, b)));
         }
@@ -308,7 +310,10 @@ impl AppState {
         self.files
             .iter()
             .map(|p| {
-                let meta = self.vault.metadata(p).ok();
+                let meta = match self.ws.explorer.sort {
+                    SortOrder::NameAsc | SortOrder::NameDesc => None,
+                    _ => self.vault.metadata(p).ok(),
+                };
                 Entry {
                     path: p.clone(),
                     modified: meta.as_ref().map_or(SystemTime::UNIX_EPOCH, |m| m.modified),

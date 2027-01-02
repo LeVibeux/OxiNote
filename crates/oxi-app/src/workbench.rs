@@ -2,6 +2,8 @@
 //! bookmarks, core plugins, explorer state, settings window, workspace
 //! dialogs, and the persistence of all of it in `.obsidian/`.
 
+mod obsidian;
+
 use oxi_core::NotePath;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -524,15 +526,16 @@ impl AppState {
 
     /// Restore `workspace-oxinote.json` (open tabs, splits, sidebars).
     pub fn restore_workspace(&mut self) -> bool {
-        let Some(json) = crate::legacy::read_config_file(&*self.vault, WORKSPACE_JSON) else {
-            return false;
-        };
-        let Ok(saved) = serde_json::from_str::<SavedWorkspace>(&json) else {
-            return false;
-        };
-        self.apply_saved_workspace(&saved);
-        self.ws.saved_layout = json;
-        true
+        if let Some(json) = crate::legacy::read_config_file(&*self.vault, WORKSPACE_JSON)
+            && let Ok(saved) = serde_json::from_str::<SavedWorkspace>(&json)
+        {
+            self.apply_saved_workspace(&saved);
+            self.ws.saved_layout = json;
+            if !self.tabs.is_empty() {
+                return true;
+            }
+        }
+        self.restore_obsidian()
     }
 
     pub fn apply_saved_workspace(&mut self, saved: &SavedWorkspace) {
@@ -558,14 +561,19 @@ impl AppState {
         let root = self.ws.layout.focused;
         self.restore_node(&saved.main, root);
         set_ratios(&mut self.ws.layout.root, &saved.main);
+        let wanted = self
+            .ws
+            .layout
+            .ordered_groups()
+            .get(saved.active_group)
+            .copied();
         // Drop groups that ended up empty (missing files).
         let alive: Vec<_> = self.tabs.iter().map(|t| t.id).collect();
         self.ws.layout.retain_tabs(&alive);
         let order = self.ws.layout.ordered_groups();
-        let focus = order
-            .get(saved.active_group)
-            .or(order.first())
-            .copied()
+        let focus = wanted
+            .filter(|g| order.contains(g))
+            .or_else(|| order.first().copied())
             .unwrap_or(root);
         self.ws.layout.focus_group(focus);
         self.sync_active_from_layout();
@@ -573,7 +581,7 @@ impl AppState {
             .last_open_files
             .iter()
             .filter_map(|p| NotePath::new(p).ok())
-            .filter(|p| self.files.contains(p))
+            .filter(|p| self.files.binary_search(p).is_ok())
             .collect();
         for p in recent {
             if !self.recent_files.contains(&p) {
@@ -620,17 +628,21 @@ impl AppState {
                 children,
             } => {
                 self.ws.layout.focus_group(group);
-                let mut ids = Vec::new();
-                for leaf in children {
+                let mut selected = None;
+                let mut first = None;
+                for (i, leaf) in children.iter().enumerate() {
                     if let Some(id) = self.restore_leaf(leaf) {
                         if leaf.pinned {
                             self.ws.layout.toggle_pin(id);
                         }
-                        ids.push(id);
+                        first.get_or_insert(id);
+                        if i == *current_tab {
+                            selected = Some(id);
+                        }
                     }
                 }
-                if let Some(id) = ids.get(*current_tab).or(ids.first()) {
-                    self.ws.layout.activate(*id);
+                if let Some(id) = selected.or(first) {
+                    self.ws.layout.activate(id);
                 }
             }
         }
@@ -646,12 +658,11 @@ impl AppState {
         let content = match leaf.state.kind.as_str() {
             "graph" => TabContent::Graph(Box::new(GraphTab::new(None))),
             "localgraph" => {
-                let c = file.filter(|f| self.files.contains(f))?;
+                let c = file.filter(|f| self.files.binary_search(f).is_ok())?;
                 TabContent::Graph(Box::new(GraphTab::new(Some(c))))
             }
             _ => {
-                let path = file.filter(|f| self.files.contains(f))?;
-                self.ensure_buffer(&path);
+                let path = file.filter(|f| self.files.binary_search(f).is_ok())?;
                 TabContent::Note(NoteTab {
                     path,
                     mode: if leaf.state.state.mode.as_deref() == Some("preview") {
@@ -697,6 +708,19 @@ impl AppState {
             .layout
             .focused_active()
             .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        // Only the active tab of each split needs a buffer. A background
+        // tab may become visible when a different tab is closed or moved.
+        let visible: Vec<_> = self
+            .ws
+            .layout
+            .groups
+            .iter()
+            .filter_map(|g| g.active.and_then(|id| self.tab_index(id)))
+            .filter_map(|i| self.tabs[i].note().map(|n| n.path.clone()))
+            .collect();
+        for path in visible {
+            self.ensure_buffer(&path);
+        }
     }
 
     pub fn tab_index(&self, id: crate::state::TabId) -> Option<usize> {
@@ -1368,7 +1392,8 @@ mod tests {
         let saved: SavedWorkspace = serde_json::from_str(
             r#"{"main":{"type":"split","direction":"vertical","children":[
                 {"type":"tabs","children":[{"state":{"type":"markdown","state":{"file":"gone.md"}}}]},
-                {"type":"tabs","currentTab":1,"children":[
+                {"type":"tabs","currentTab":2,"children":[
+                    {"state":{"type":"markdown","state":{"file":"missing.md"}}},
                     {"state":{"type":"markdown","state":{"file":"A.md"}}},
                     {"state":{"type":"markdown","state":{"file":"B.md","mode":"preview"}}}]}]},
               "left":{"collapsed":true,"width":200,"pane":"search"},

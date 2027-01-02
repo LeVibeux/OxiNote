@@ -637,6 +637,10 @@ impl AppState {
     /// in place; the type in `types.json` follows. Returns the number of
     /// notes changed.
     pub fn rename_property_everywhere(&mut self, old: &str, new: &str) -> usize {
+        if let Err(e) = self.index.require_complete() {
+            self.error(e.to_string());
+            return 0;
+        }
         let new = new.trim();
         if new.is_empty() || new == old {
             return 0;
@@ -672,6 +676,7 @@ impl AppState {
     ///
     /// [`Error::Other`] for an invalid tag name.
     pub fn plan_tag_rename(&self, old: &str, new: &str) -> Result<Vec<NotePath>> {
+        self.index.require_complete()?;
         props::rename_tag("", old, new)?;
         let mut out = Vec::new();
         for p in self.index.files_with_tag(old) {

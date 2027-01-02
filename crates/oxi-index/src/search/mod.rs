@@ -6,6 +6,8 @@
 //! documents before the exact evaluation of the query AST.
 
 pub mod query;
+mod snapshot;
+pub use snapshot::build_indexes;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -27,7 +29,7 @@ const TITLE_BONUS: u32 = 10;
 static TASK_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\s*(?:[-*+]|\d+[.)])\s+\[(.)\](?:\s+|$)").ok());
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct TaskRange {
     /// Byte range of the task text (after the checkbox).
     start: usize,
@@ -36,7 +38,7 @@ struct TaskRange {
 }
 
 /// One indexed note.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Doc {
     path: NotePath,
     source: String,
@@ -57,14 +59,14 @@ impl Doc {
         let folded = Folded::new(source);
         let line_starts = text::line_starts(source);
         let (sections, blocks, tasks) = structure(source, &line_starts);
-        let mut tokens: Vec<String> = folded
+        let mut tokens: Vec<&str> = folded
             .text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
-            .map(str::to_string)
             .collect();
-        tokens.sort();
+        tokens.sort_unstable();
         tokens.dedup();
+        let tokens = tokens.into_iter().map(str::to_owned).collect();
         Self {
             file_name: path.file_name().to_string(),
             file_name_folded: Folded::new(path.file_name()).text,
@@ -728,7 +730,11 @@ impl SearchIndex {
     /// Index (or re-index) a note from its source.
     pub fn update(&mut self, path: &NotePath, source: &str) {
         self.remove(path);
-        let doc = Doc::new(path.clone(), source);
+        self.insert_doc(Doc::new(path.clone(), source));
+    }
+
+    fn insert_doc(&mut self, doc: Doc) {
+        let path = doc.path.clone();
         let id = match self.free.pop() {
             Some(id) => id,
             None => {
@@ -742,7 +748,17 @@ impl SearchIndex {
         if let Some(slot) = self.docs.get_mut(id) {
             *slot = Some(doc);
         }
-        self.ids.insert(path.clone(), id);
+        self.ids.insert(path, id);
+    }
+
+    pub(crate) fn indexed_text(&self, path: &NotePath) -> Option<(&str, &Folded)> {
+        let doc = self.docs.get(*self.ids.get(path)?)?.as_ref()?;
+        Some((&doc.source, &doc.folded))
+    }
+
+    /// Original contents, including any edits indexed from a buffer.
+    pub fn source(&self, path: &NotePath) -> Option<&str> {
+        self.indexed_text(path).map(|(text, _)| text)
     }
 
     /// Drop a note from the index.

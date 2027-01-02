@@ -1092,3 +1092,60 @@ fn a_vault_set_up_by_obsirust_keeps_its_workspace_and_git_settings() {
         "{gitignore}"
     );
 }
+
+#[test]
+fn recent_vault_session_reopens_active_tab_and_loads_others_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join(".obsidian");
+    std::fs::create_dir_all(&config).unwrap();
+    for name in ["A.md", "B.md", "C.md"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    let obsidian = r#"{"active":"bb","main":{"type":"split","children":[
+        {"type":"tabs","currentTab":0,"children":[
+          {"id":"aa","type":"leaf","state":{"type":"markdown","state":{"file":"A.md"}}},
+          {"id":"bb","type":"leaf","state":{"type":"markdown","state":{"file":"B.md","mode":"preview"}}}
+        ]}]},"lastOpenFiles":["A.md"]}"#;
+    std::fs::write(config.join("workspace.json"), obsidian).unwrap();
+    let mut first = app();
+    first.state = None;
+    first.open_vault(root.to_owned());
+    let s = state(&mut first);
+    let a = NotePath::new("A.md").unwrap();
+    let b = NotePath::new("B.md").unwrap();
+    let c = NotePath::new("C.md").unwrap();
+    assert_eq!(s.active_note(), Some(&b));
+    assert_eq!(
+        s.active_tab().unwrap().note().unwrap().mode,
+        crate::state::ViewMode::Reading
+    );
+    s.open(&a, OpenIn::NewTab);
+    s.open(&c, OpenIn::NewTab);
+    s.set_active(1);
+    assert!(s.save_workspace());
+    drop(first);
+
+    let mut next = app();
+    next.state = None;
+    next.recent.push(root.to_owned());
+    next.startup.fresh = true;
+    next.start_session();
+    assert!(next.state.is_none());
+    next.startup.fresh = false;
+    next.start_session();
+    let s = state(&mut next);
+    assert_eq!(s.active_note(), Some(&a));
+    assert_eq!(s.tabs.len(), 3);
+    assert_eq!(s.buffers.len(), 1);
+    assert_eq!(s.buffers[&a].text, "A.md");
+    s.set_active(2);
+    assert_eq!(s.buffers[&c].text, "C.md");
+    s.close_tab(2);
+    s.close_tab(1);
+    assert_eq!(s.buffers[&b].text, "B.md");
+    assert_eq!(
+        std::fs::read_to_string(config.join("workspace.json")).unwrap(),
+        obsidian
+    );
+}

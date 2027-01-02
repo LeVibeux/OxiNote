@@ -218,6 +218,14 @@ impl Vault {
         self.root.join(CONFIG_DIR)
     }
 
+    /// One sorted inventory shared by the watcher, explorer and indexer.
+    pub fn inventory(&self) -> Result<(Vec<NotePath>, Vec<String>)> {
+        let (mut files, mut folders) = self.walk()?;
+        files.sort();
+        folders.sort();
+        Ok((files, folders))
+    }
+
     /// All folders (vault-relative, sorted), excluding hidden/config/trash.
     pub fn list_folders(&self) -> Result<Vec<String>> {
         let (_, mut folders) = self.walk()?;
@@ -316,7 +324,18 @@ impl Vault {
         VaultWatcher,
         std::sync::mpsc::Receiver<oxi_core::VaultEvent>,
     )> {
-        watch::start(self)
+        self.watch_inventory(self.walk()?.0)
+    }
+
+    /// Start tracking changes using an inventory taken just before registration.
+    pub fn watch_inventory(
+        &self,
+        files: Vec<NotePath>,
+    ) -> Result<(
+        VaultWatcher,
+        std::sync::mpsc::Receiver<oxi_core::VaultEvent>,
+    )> {
+        watch::start(self, files)
     }
 }
 

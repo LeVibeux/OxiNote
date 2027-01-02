@@ -180,10 +180,13 @@ impl Mapper {
     }
 }
 
-pub(crate) fn start(vault: &Vault) -> Result<(VaultWatcher, Receiver<VaultEvent>)> {
+pub(crate) fn start(
+    vault: &Vault,
+    files: Vec<NotePath>,
+) -> Result<(VaultWatcher, Receiver<VaultEvent>)> {
     let (tx, rx) = mpsc::channel();
     let snapshot = vault.clone();
-    let known = snapshot.walk()?.0.into_iter().collect();
+    let known = files.into_iter().collect();
     let mut mapper = Mapper {
         vault: snapshot,
         known,

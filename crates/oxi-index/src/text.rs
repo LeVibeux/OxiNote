@@ -101,7 +101,7 @@ pub(crate) fn percent_encode_path(s: &str) -> String {
 
 /// A case-folded copy of a text with a mapping back to the original byte
 /// offsets.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Folded {
     /// Lowercased text.
     pub text: String,
