@@ -368,6 +368,20 @@ impl AppState {
         }
     }
 
+    /// Save a user preference, never a transient change reported by the OS.
+    pub fn set_theme(&mut self, choice: crate::settings::ThemeChoice) {
+        self.settings.theme = choice;
+        if self.ws.read_only {
+            return;
+        }
+        let mut look = parse_map(self.vault.read_config_file(APPEARANCE_JSON).as_deref());
+        look.insert("theme".into(), choice.vault_name().into());
+        let json = serde_json::to_string_pretty(&look).unwrap_or_default();
+        if let Err(e) = self.vault.write_config_file(APPEARANCE_JSON, &json) {
+            self.error(format!("Cannot save {APPEARANCE_JSON}: {e}"));
+        }
+    }
+
     /// Write the editor/appearance settings to `app.json` and
     /// `appearance.json`, keeping all other keys.
     pub fn save_vault_settings(&mut self) {
@@ -391,15 +405,7 @@ impl AppState {
         );
         let mut look = parse_map(self.vault.read_config_file(APPEARANCE_JSON).as_deref());
         look.insert("baseFontSize".into(), (s.font_size.round() as i64).into());
-        look.insert(
-            "theme".into(),
-            match s.theme {
-                crate::settings::ThemeChoice::Dark => "obsidian",
-                crate::settings::ThemeChoice::Light => "moonstone",
-                crate::settings::ThemeChoice::System => "system",
-            }
-            .into(),
-        );
+        look.insert("theme".into(), s.theme.vault_name().into());
         match s.accent {
             Some([r, g, b]) => {
                 look.insert(
@@ -1192,6 +1198,31 @@ mod tests {
     use crate::backend::MemVault;
     use crate::fake::FakeIndex;
     use crate::settings::ThemeChoice;
+
+    #[test]
+    fn theme_selection_survives_reload_without_changing_other_keys() {
+        let mut s = state();
+        s.vault
+            .write_config_file(
+                APPEARANCE_JSON,
+                r##"{"theme":"obsidian","accentColor":"#112233","custom":true}"##,
+            )
+            .unwrap();
+        s.load_workbench();
+        assert_eq!(s.settings.theme, ThemeChoice::Dark);
+        s.execute(Command::FollowSystemTheme);
+        let saved = s.vault.read_config_file(APPEARANCE_JSON).unwrap();
+        let data: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(data["theme"], "system");
+        assert_eq!(data["custom"], true);
+        assert_eq!(data["accentColor"], "#112233");
+        s.settings.theme = ThemeChoice::Light;
+        s.load_workbench();
+        assert_eq!(s.settings.theme, ThemeChoice::System);
+        s.ws.read_only = true;
+        s.execute(Command::ToggleTheme);
+        assert_eq!(s.vault.read_config_file(APPEARANCE_JSON).unwrap(), saved);
+    }
 
     fn state() -> AppState {
         let v = MemVault::with_files(

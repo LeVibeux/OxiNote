@@ -35,6 +35,14 @@ Il se trouve hors du coffre dans le dossier de cache de l’application
 Vous pouvez le supprimer après avoir fermé OxiNote. Il sera reconstruit à
 la prochaine ouverture.
 
+### Apparence
+
+Dans *Settings → Appearance → Color scheme*, choisissez **System** pour suivre
+les changements du bureau sans redémarrer, ou **Light** et **Dark** pour fixer
+le thème. La palette de commandes propose aussi *Appearance: Follow system theme*.
+OxiNote conserve le choix du coffre dans `.obsidian/appearance.json`. Sous Linux,
+le suivi utilise le portail de préférences du bureau (XDG Desktop Portal).
+
 ### Mises à jour
 
 OxiNote vérifie une fois par jour au démarrage si une nouvelle release est publiée,

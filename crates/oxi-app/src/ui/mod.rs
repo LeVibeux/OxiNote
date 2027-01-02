@@ -214,6 +214,8 @@ impl OxinoteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
+        #[cfg(target_os = "linux")]
+        theme::linux::start(&cc.egui_ctx);
         let mut settings: Settings = if startup.fresh {
             Settings::default()
         } else {
@@ -318,6 +320,9 @@ impl OxinoteApp {
         };
         let s = &self.startup;
         state.ws.read_only = s.screenshot.is_some();
+        if let Some(theme) = s.theme {
+            state.settings.theme = theme;
+        }
         if s.open.is_empty() && !s.fresh && !state.ws.read_only {
             state.restore_workspace();
         }
@@ -833,6 +838,7 @@ impl OxinoteApp {
             return;
         };
         let caches = &mut self.caches;
+        state.dark_mode = ctx.theme() == egui::Theme::Dark;
         state.tick(self.start.elapsed().as_secs_f64());
         state.poll_vault();
         caches.pdf.gc(ctx.input(|i| i.time));
@@ -996,6 +1002,8 @@ impl eframe::App for OxinoteApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let s = self.state.as_ref().map_or(&self.settings, |s| &s.settings);
+        #[cfg(target_os = "linux")]
+        theme::linux::supply_theme(ctx, raw_input);
         let line = ctx.options(|o| o.input_options.line_scroll_speed);
         crate::scroll::adjust_wheel_events(
             &mut raw_input.events,

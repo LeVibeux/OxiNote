@@ -13,6 +13,16 @@ pub enum ThemeChoice {
     Dark,
 }
 
+impl ThemeChoice {
+    pub fn vault_name(self) -> &'static str {
+        match self {
+            Self::Dark => "obsidian",
+            Self::Light => "moonstone",
+            Self::System => "system",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LeftPane {
     #[default]

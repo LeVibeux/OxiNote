@@ -9,7 +9,7 @@
 //! capture screenshots headlessly): `--demo`, `--screenshot FILE`,
 //! `--frames N`, `--size WxH`, `--open NOTE` (repeatable), `--reading`,
 //! `--graph`, `--palette`, `--switcher QUERY`, `--search QUERY`,
-//! `--theme dark|light`, `--left files|search|tags|properties`,
+//! `--theme system|dark|light`, `--left files|search|tags|properties`,
 //! `--right backlinks|outgoing|outline|properties`, `--fresh`, `--renderer glow|wgpu`.
 
 // Release builds on Windows are GUI apps: no console window behind them.

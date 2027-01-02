@@ -1,5 +1,8 @@
 //! Obsidian-like colours (purple accent) for both themes.
 
+#[cfg(target_os = "linux")]
+pub(super) mod linux;
+
 use eframe::egui::{self, Color32, Context, FontFamily as FontFamilyName, Stroke, Theme};
 
 use crate::settings::ThemeChoice;

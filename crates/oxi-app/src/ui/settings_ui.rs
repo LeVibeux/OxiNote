@@ -572,28 +572,19 @@ fn appearance_page(ui: &mut egui::Ui, state: &mut AppState) {
     let mut changed = false;
     let pal = Palette::of(ui.ctx());
     let s = &mut state.settings;
+    let mut scheme = s.theme;
     row(
         ui,
-        "Base color scheme",
-        "Choose Obsidian's default color scheme.",
+        "Color scheme",
+        "System follows your desktop’s light or dark appearance.",
         |ui| {
-            egui::ComboBox::from_id_salt("theme")
-                .selected_text(match s.theme {
-                    ThemeChoice::Dark => "Dark",
-                    ThemeChoice::Light => "Light",
-                    ThemeChoice::System => "Adapt to system",
-                })
-                .show_ui(ui, |ui| {
-                    changed |= ui
-                        .selectable_value(&mut s.theme, ThemeChoice::Dark, "Dark")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut s.theme, ThemeChoice::Light, "Light")
-                        .changed();
-                    changed |= ui
-                        .selectable_value(&mut s.theme, ThemeChoice::System, "Adapt to system")
-                        .changed();
-                });
+            for (choice, label) in [
+                (ThemeChoice::Dark, "Dark"),
+                (ThemeChoice::Light, "Light"),
+                (ThemeChoice::System, "System"),
+            ] {
+                ui.selectable_value(&mut scheme, choice, label);
+            }
         },
     );
     row(
@@ -674,6 +665,10 @@ fn appearance_page(ui: &mut egui::Ui, state: &mut AppState) {
         "Show the icon bar on the left edge of the window.",
         &mut s.show_ribbon,
     );
+    if scheme != s.theme {
+        state.set_theme(scheme);
+        ui.ctx().request_repaint();
+    }
     if changed {
         state.save_vault_settings();
     }

@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-app"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "directories",
@@ -3057,12 +3057,13 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
+ "zbus",
  "zip",
 ]
 
 [[package]]
 name = "oxi-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3077,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3086,14 +3087,14 @@ dependencies = [
 
 [[package]]
 name = "oxi-graph"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "oxi-core",
 ]
 
 [[package]]
 name = "oxi-index"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "oxi-core",
  "oxi-markdown",
@@ -3108,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-markdown"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "oxi-core",
  "percent-encoding",
@@ -3119,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "oxi-vault"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "notify-debouncer-full",

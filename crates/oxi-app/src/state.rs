@@ -178,6 +178,8 @@ pub struct AppState {
     index_factory: IndexFactory,
     pub commands: CommandRegistry,
     pub settings: Settings,
+    /// Effective palette, including the OS choice in System mode.
+    pub dark_mode: bool,
     /// Vault files and folders (explorer).
     pub files: Vec<NotePath>,
     pub folders: Vec<String>,
@@ -245,6 +247,7 @@ impl AppState {
             index,
             index_factory,
             commands: CommandRegistry::default(),
+            dark_mode: false,
             settings,
             files,
             folders,
@@ -1248,11 +1251,14 @@ impl AppState {
             Command::ToggleRightSidebar => self.settings.right_open = !self.settings.right_open,
             Command::Ws(c) => self.exec_ws(c),
             Command::ReloadVault => self.reload_vault(),
-            Command::ToggleTheme => {
-                self.settings.theme = match self.settings.theme {
-                    ThemeChoice::Dark => ThemeChoice::Light,
+            Command::ToggleTheme | Command::FollowSystemTheme => {
+                let choice = match (cmd, self.settings.theme) {
+                    (Command::FollowSystemTheme, _) => ThemeChoice::System,
+                    (_, ThemeChoice::Dark) => ThemeChoice::Light,
+                    (_, ThemeChoice::System) if self.dark_mode => ThemeChoice::Light,
                     _ => ThemeChoice::Dark,
                 };
+                self.set_theme(choice);
             }
             Command::ToggleMonospace => {
                 self.settings.monospace_editor = !self.settings.monospace_editor;
@@ -1659,6 +1665,11 @@ mod tests {
         assert!(!s.settings.left_open);
         s.execute(Command::ToggleTheme);
         assert_eq!(s.settings.theme, ThemeChoice::Dark);
+        s.execute(Command::FollowSystemTheme);
+        assert_eq!(s.settings.theme, ThemeChoice::System);
+        s.dark_mode = true;
+        s.execute(Command::ToggleTheme);
+        assert_eq!(s.settings.theme, ThemeChoice::Light);
         s.execute(Command::QuickSwitcher);
         assert!(matches!(s.modal, Some(Modal::QuickSwitcher { .. })));
         s.execute(Command::OpenDailyNote);
