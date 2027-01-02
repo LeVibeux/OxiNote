@@ -4,11 +4,12 @@
 //! oxinote-app [VAULT_PATH]
 //! ```
 //!
-//! Without a path a vault picker is shown. Hidden debugging flags (used to
+//! Without a path reopen the most recent vault, or show the picker (--fresh).
+//! Hidden debugging flags (used to
 //! capture screenshots headlessly): `--demo`, `--screenshot FILE`,
 //! `--frames N`, `--size WxH`, `--open NOTE` (repeatable), `--reading`,
 //! `--graph`, `--palette`, `--switcher QUERY`, `--search QUERY`,
-//! `--theme dark|light`, `--left files|search|tags|properties`,
+//! `--theme system|dark|light`, `--left files|search|tags|properties`,
 //! `--right backlinks|outgoing|outline|properties`, `--fresh`, `--renderer glow|wgpu`.
 
 // Release builds on Windows are GUI apps: no console window behind them.

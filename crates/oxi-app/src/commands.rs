@@ -34,6 +34,7 @@ pub enum Command {
     ToggleRightSidebar,
     ReloadVault,
     ToggleTheme,
+    FollowSystemTheme,
     ToggleMonospace,
     SwitchVault,
     // Editor (applied by the editor widget, see `crate::editor`).
@@ -148,6 +149,7 @@ impl Default for CommandRegistry {
             spec(ToggleRightSidebar, "Toggle right sidebar", None),
             spec(ReloadVault, "Reload vault (rebuild index)", None),
             spec(ToggleTheme, "Appearance: Toggle dark/light mode", None),
+            spec(FollowSystemTheme, "Appearance: Follow system theme", None),
             spec(ToggleMonospace, "Editor: Toggle monospace font", None),
             spec(SwitchVault, "Open another vault", None),
             spec(ToggleBold, "Toggle bold", sc(c, Key::B)),

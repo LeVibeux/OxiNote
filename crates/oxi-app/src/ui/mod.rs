@@ -214,6 +214,8 @@ impl OxinoteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install(&cc.egui_ctx);
+        #[cfg(target_os = "linux")]
+        theme::linux::start(&cc.egui_ctx);
         let mut settings: Settings = if startup.fresh {
             Settings::default()
         } else {
@@ -246,30 +248,58 @@ impl OxinoteApp {
             start: Instant::now(),
             title: String::new(),
         };
-        if startup.demo {
-            app.open_demo();
-        } else if let Some(v) = &startup.vault {
-            app.open_vault(v.clone());
-        }
-        app.apply_startup();
+        app.start_session();
         app
+    }
+
+    fn start_session(&mut self) {
+        if self.startup.demo {
+            self.open_demo();
+        } else if let Some(path) = self.startup.vault.clone() {
+            self.open_vault(path);
+        } else if !self.startup.fresh
+            && self.startup.screenshot.is_none()
+            && let Some(path) = self.recent.vaults.first().cloned()
+        {
+            self.open_vault(path);
+        }
     }
 
     fn open_demo(&mut self) {
         let state = AppState::new(Box::new(demo_vault()), fake_index, self.settings.clone());
         self.state = Some(state);
         self.caches = UiCaches::default();
+        self.apply_startup();
     }
 
     fn open_vault(&mut self, path: PathBuf) {
         let path = path.canonicalize().unwrap_or(path);
-        match DiskVault::open(&path) {
-            Ok(v) => {
-                let mut state = AppState::new(Box::new(v), real_index, self.settings.clone());
+        // Fuzzy --open queries can depend on aliases. Exact paths can open
+        // immediately. Captures need a complete index for deterministic frames.
+        let background = self.startup.screenshot.is_none()
+            && self
+                .startup
+                .open
+                .iter()
+                .all(|name| NotePath::new(name).is_ok_and(|p| path.join(p.as_str()).is_file()));
+        match DiskVault::open(&path).and_then(|mut v| {
+            let prepared = background.then(|| v.prepare()).transpose()?;
+            Ok(AppState::initialize(
+                Box::new(v),
+                real_index,
+                self.settings.clone(),
+                prepared,
+            ))
+        }) {
+            Ok(mut state) => {
                 state.updates.enabled = self.startup.screenshot.is_none();
                 self.state = Some(state);
                 self.caches = UiCaches::default();
                 self.picker_error = None;
+                self.apply_startup();
+                if self.startup.screenshot.is_some() {
+                    return;
+                }
                 self.recent.push(path);
                 if let Some(f) = &self.recent_file
                     && let Err(e) = self.recent.save(f)
@@ -290,6 +320,9 @@ impl OxinoteApp {
         };
         let s = &self.startup;
         state.ws.read_only = s.screenshot.is_some();
+        if let Some(theme) = s.theme {
+            state.settings.theme = theme;
+        }
         if s.open.is_empty() && !s.fresh && !state.ws.read_only {
             state.restore_workspace();
         }
@@ -805,6 +838,7 @@ impl OxinoteApp {
             return;
         };
         let caches = &mut self.caches;
+        state.dark_mode = ctx.theme() == egui::Theme::Dark;
         state.tick(self.start.elapsed().as_secs_f64());
         state.poll_vault();
         caches.pdf.gc(ctx.input(|i| i.time));
@@ -909,6 +943,9 @@ impl OxinoteApp {
         if state.note_info_stale() || !state.toasts.is_empty() || state.git.running > 0 {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        if state.index.indexing() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         // Poll the file watcher regularly.
         ctx.request_repaint_after(Duration::from_secs(1));
         let title = match state.active_tab() {
@@ -924,6 +961,8 @@ impl OxinoteApp {
             state.shutdown();
             self.settings = state.settings.clone();
             self.state = None;
+            // Don't replay CLI overrides when choosing another vault.
+            self.startup = Startup::default();
         }
     }
 }
@@ -963,6 +1002,8 @@ impl eframe::App for OxinoteApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let s = self.state.as_ref().map_or(&self.settings, |s| &s.settings);
+        #[cfg(target_os = "linux")]
+        theme::linux::supply_theme(ctx, raw_input);
         let line = ctx.options(|o| o.input_options.line_scroll_speed);
         crate::scroll::adjust_wheel_events(
             &mut raw_input.events,

@@ -196,7 +196,21 @@ impl MetadataCache {
         self.extend_entries(notes.into_iter().map(|(p, n)| (p, Some(n))));
     }
 
-    fn extend_entries(
+    /// Build a provisional resolver without reading the contents of any note.
+    pub fn from_paths(paths: &[NotePath]) -> Self {
+        let mut cache = Self::new();
+        for path in paths {
+            cache.index_path(path);
+            let data = path.is_markdown().then(|| NoteData {
+                parsed: ParsedNote::default(),
+                resolved: Vec::new(),
+            });
+            cache.files.insert(path.clone(), data);
+        }
+        cache
+    }
+
+    pub(crate) fn extend_entries(
         &mut self,
         entries: impl IntoIterator<Item = (NotePath, Option<ParsedNote>)>,
     ) {
@@ -571,6 +585,34 @@ impl MetadataCache {
         vault: &dyn VaultRead,
         path: &NotePath,
     ) -> Vec<(NotePath, Vec<SearchMatch>)> {
+        self.find_mentions(path, |src, parsed, needles| {
+            let source = vault.read_to_string(src).ok()?;
+            Some(mention_matches(
+                &source,
+                &Folded::new(&source),
+                parsed,
+                needles,
+            ))
+        })
+    }
+
+    /// Search the already normalized text, including unsaved edits.
+    pub fn indexed_mentions(
+        &self,
+        search: &crate::SearchIndex,
+        path: &NotePath,
+    ) -> Vec<(NotePath, Vec<SearchMatch>)> {
+        self.find_mentions(path, |src, parsed, needles| {
+            let (source, folded) = search.indexed_text(src)?;
+            Some(mention_matches(source, folded, parsed, needles))
+        })
+    }
+
+    fn find_mentions(
+        &self,
+        path: &NotePath,
+        matches_for: impl Fn(&NotePath, &ParsedNote, &[String]) -> Option<Vec<SearchMatch>>,
+    ) -> Vec<(NotePath, Vec<SearchMatch>)> {
         let mut needles: Vec<String> = Vec::new();
         let mut add = |s: &str| {
             let f = Folded::new(s.trim()).text;
@@ -590,10 +632,9 @@ impl MetadataCache {
             if src == path {
                 continue;
             }
-            let Ok(source) = vault.read_to_string(src) else {
+            let Some(matches) = matches_for(src, &data.parsed, &needles) else {
                 continue;
             };
-            let matches = mention_matches(&source, &data.parsed, &needles);
             if !matches.is_empty() {
                 out.push((src.clone(), matches));
             }
@@ -829,8 +870,12 @@ impl LinkResolver for MetadataCache {
 
 /// Whole-word occurrences of any of `needles` (folded) in `source`, outside
 /// the frontmatter and outside link spans, grouped by line.
-fn mention_matches(source: &str, parsed: &ParsedNote, needles: &[String]) -> Vec<SearchMatch> {
-    let folded = Folded::new(source);
+fn mention_matches(
+    source: &str,
+    folded: &Folded,
+    parsed: &ParsedNote,
+    needles: &[String],
+) -> Vec<SearchMatch> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for n in needles {
         for (s, e) in text::find_whole_words(&folded.text, n) {

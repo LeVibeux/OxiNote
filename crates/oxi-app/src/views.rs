@@ -616,6 +616,17 @@ pub fn note_names(state: &AppState, path: &NotePath) -> Vec<String> {
     v
 }
 
+fn mention_source(state: &AppState, path: &NotePath) -> Option<String> {
+    if let Some(buffer) = state.buffers.get(path) {
+        return Some(buffer.text.clone());
+    }
+    state
+        .index
+        .indexed_source(path)
+        .map(str::to_owned)
+        .or_else(|| state.note_text(path))
+}
+
 /// Linked mentions of `path` grouped by source note, with context.
 pub fn linked_mentions(state: &AppState, path: &NotePath, more: bool) -> Grouped {
     let mut grouped: Grouped = Vec::new();
@@ -623,13 +634,13 @@ pub fn linked_mentions(state: &AppState, path: &NotePath, more: bool) -> Grouped
     for bl in state.index.backlinks(path) {
         let Some(source) = texts
             .entry(bl.source.clone())
-            .or_insert_with(|| state.note_text(&bl.source))
-            .clone()
+            .or_insert_with(|| mention_source(state, &bl.source))
+            .as_deref()
         else {
             continue;
         };
         let span = (bl.link.span.start, bl.link.span.end);
-        let item = context_for(&source, bl.link.line, &[span], more);
+        let item = context_for(source, bl.link.line, &[span], more);
         match grouped.last_mut() {
             Some((p, v)) if *p == bl.source => {
                 // Several links in the same context: merge highlights.
@@ -650,7 +661,7 @@ pub fn unlinked_mentions(state: &AppState, path: &NotePath, more: bool) -> Group
     let names = note_names(state, path);
     let mut out = Vec::new();
     for src in state.index.unlinked_mentions(state.vault.as_read(), path) {
-        let Some(source) = state.note_text(&src) else {
+        let Some(source) = mention_source(state, &src) else {
             continue;
         };
         let parsed = state.parsed_with_text(&src, &source);

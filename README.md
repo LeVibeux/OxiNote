@@ -18,6 +18,31 @@ Sur Ubuntu / Debian, installez le paquet `.deb` (double-clic, ou
 `sudo apt install ./oxinote_<version>_amd64.deb`) : OxiNote apparaît dans le menu
 des applications et `oxinote` est disponible dans le terminal.
 
+### Réouverture du coffre
+
+Sans argument, OxiNote rouvre le dernier coffre et restaure les onglets de
+`.obsidian/workspace-oxinote.json`. Si aucune page ne peut être restaurée,
+OxiNote cherche le document actif dans `.obsidian/workspace.json` sans modifier
+ce fichier. Utilisez `oxinote-app --fresh` pour afficher le sélecteur de coffres.
+
+Pendant l’indexation, vous pouvez lire et modifier les notes. Les recherches et
+les liens entrants se complètent à la fin du chargement. Les renommages qui
+réécrivent les liens doivent attendre la fin de l’indexation.
+
+Le cache local contient le texte des notes en clair et leurs métadonnées.
+Il se trouve hors du coffre dans le dossier de cache de l’application
+(`$XDG_CACHE_HOME/oxinote/indexes` ou `~/.cache/oxinote/indexes` sous Linux).
+Vous pouvez le supprimer après avoir fermé OxiNote. Il sera reconstruit à
+la prochaine ouverture.
+
+### Apparence
+
+Dans *Settings → Appearance → Color scheme*, choisissez **System** pour suivre
+les changements du bureau sans redémarrer, ou **Light** et **Dark** pour fixer
+le thème. La palette de commandes propose aussi *Appearance: Follow system theme*.
+OxiNote conserve le choix du coffre dans `.obsidian/appearance.json`. Sous Linux,
+le suivi utilise le portail de préférences du bureau (XDG Desktop Portal).
+
 ### Mises à jour
 
 OxiNote vérifie une fois par jour au démarrage si une nouvelle release est publiée,

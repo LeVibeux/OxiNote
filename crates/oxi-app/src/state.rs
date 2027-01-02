@@ -178,6 +178,8 @@ pub struct AppState {
     index_factory: IndexFactory,
     pub commands: CommandRegistry,
     pub settings: Settings,
+    /// Effective palette, including the OS choice in System mode.
+    pub dark_mode: bool,
     /// Vault files and folders (explorer).
     pub files: Vec<NotePath>,
     pub folders: Vec<String>,
@@ -220,11 +222,24 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
-        mut vault: Box<dyn VaultBackend>,
+        vault: Box<dyn VaultBackend>,
         index_factory: IndexFactory,
         settings: Settings,
     ) -> Self {
-        let mut index = index_factory(vault.as_read());
+        Self::initialize(vault, index_factory, settings, None)
+    }
+
+    pub(crate) fn initialize(
+        mut vault: Box<dyn VaultBackend>,
+        index_factory: IndexFactory,
+        settings: Settings,
+        prepared: Option<crate::backend::startup::Prepared>,
+    ) -> Self {
+        let ready = prepared.is_some();
+        let (mut index, files, folders): (Box<dyn IndexBackend>, _, _) = match prepared {
+            Some(p) => (Box::new(p.index), p.files, p.folders),
+            None => (index_factory(vault.as_read()), Vec::new(), Vec::new()),
+        };
         index.set_user_ignore_filters(vault.app_config().unwrap_or_default().user_ignore_filters);
         let views = crate::views::ViewsState::new(vault.root().as_deref());
         let mut state = Self {
@@ -232,9 +247,10 @@ impl AppState {
             index,
             index_factory,
             commands: CommandRegistry::default(),
+            dark_mode: false,
             settings,
-            files: Vec::new(),
-            folders: Vec::new(),
+            files,
+            folders,
             tabs: Vec::new(),
             active: None,
             buffers: HashMap::new(),
@@ -259,13 +275,15 @@ impl AppState {
             git: crate::git_backup::GitService::default(),
             updates: crate::update::UpdateService::default(),
             vault: {
-                if let Err(e) = vault.start_watching() {
+                if !ready && let Err(e) = vault.start_watching() {
                     eprintln!("file watcher unavailable: {e}");
                 }
                 vault
             },
         };
-        state.refresh_files();
+        if !ready {
+            state.refresh_files();
+        }
         state.load_workbench();
         state.git_load_settings();
         state
@@ -333,12 +351,19 @@ impl AppState {
         self.tabs.insert(at, Tab { id, content });
         let focused = self.ws.layout.focused;
         self.ws.layout.insert_tab(focused, id, None);
-        self.set_active(at);
+        self.activate_tab(at);
         at
     }
 
     /// Activate tab `i`, autosaving what was being edited.
     pub fn set_active(&mut self, i: usize) {
+        if let Some(path) = self.tabs.get(i).and_then(Tab::note).map(|n| n.path.clone()) {
+            self.ensure_buffer(&path);
+        }
+        self.activate_tab(i);
+    }
+
+    fn activate_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
         }
@@ -552,6 +577,17 @@ impl AppState {
     /// Advance time: autosave debounced buffers and expire toasts.
     pub fn tick(&mut self, now: f64) {
         self.now = now;
+        if let Some(result) = self.index.poll_index(self.vault.as_read()) {
+            if let Err(e) = result {
+                self.error(format!("Cannot index vault: {e}"));
+            }
+            // Bypass the normal typing debounce when the real index arrives.
+            self.info_key = None;
+            self.views.linked.key = None;
+            self.views.unlinked.key = None;
+            self.views.outgoing_mentions.key = None;
+            self.bump();
+        }
         let delay = self.settings.autosave_delay;
         let due: Vec<NotePath> = self
             .buffers
@@ -702,6 +738,10 @@ impl AppState {
             // Echo of our own save (or identical content).
             if let Some(b) = self.buffers.get_mut(path) {
                 b.saved = disk;
+                // An echo of the previous save may arrive after another keystroke.
+                if b.is_dirty() {
+                    self.index.update_from_source(path, &b.text);
+                }
             }
         } else if !b.is_dirty() {
             if let Some(b) = self.buffers.get_mut(path) {
@@ -1211,11 +1251,14 @@ impl AppState {
             Command::ToggleRightSidebar => self.settings.right_open = !self.settings.right_open,
             Command::Ws(c) => self.exec_ws(c),
             Command::ReloadVault => self.reload_vault(),
-            Command::ToggleTheme => {
-                self.settings.theme = match self.settings.theme {
-                    ThemeChoice::Dark => ThemeChoice::Light,
+            Command::ToggleTheme | Command::FollowSystemTheme => {
+                let choice = match (cmd, self.settings.theme) {
+                    (Command::FollowSystemTheme, _) => ThemeChoice::System,
+                    (_, ThemeChoice::Dark) => ThemeChoice::Light,
+                    (_, ThemeChoice::System) if self.dark_mode => ThemeChoice::Light,
                     _ => ThemeChoice::Dark,
                 };
+                self.set_theme(choice);
             }
             Command::ToggleMonospace => {
                 self.settings.monospace_editor = !self.settings.monospace_editor;
@@ -1622,6 +1665,11 @@ mod tests {
         assert!(!s.settings.left_open);
         s.execute(Command::ToggleTheme);
         assert_eq!(s.settings.theme, ThemeChoice::Dark);
+        s.execute(Command::FollowSystemTheme);
+        assert_eq!(s.settings.theme, ThemeChoice::System);
+        s.dark_mode = true;
+        s.execute(Command::ToggleTheme);
+        assert_eq!(s.settings.theme, ThemeChoice::Light);
         s.execute(Command::QuickSwitcher);
         assert!(matches!(s.modal, Some(Modal::QuickSwitcher { .. })));
         s.execute(Command::OpenDailyNote);

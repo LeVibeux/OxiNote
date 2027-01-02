@@ -7,6 +7,8 @@
 //! implementations ([`DiskVault`], [`RealIndex`], [`ForceEngine`]) are pure
 //! delegation to the upstream public APIs.
 
+pub(crate) mod startup;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -525,6 +527,19 @@ impl VaultBackend for MemVault {
 
 /// Everything the app needs from the metadata cache and the search index.
 pub trait IndexBackend: LinkResolver {
+    fn indexing(&self) -> bool {
+        false
+    }
+    fn poll_index(&mut self, _vault: &dyn VaultRead) -> Option<Result<()>> {
+        None
+    }
+    fn require_complete(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Text used to compute mention offsets, when the index retains it.
+    fn indexed_source(&self, _path: &NotePath) -> Option<&str> {
+        None
+    }
     fn files(&self) -> Vec<NotePath>;
     fn get(&self, path: &NotePath) -> Option<&ParsedNote>;
     fn backlinks(&self, path: &NotePath) -> Vec<Backlink>;
@@ -604,6 +619,8 @@ pub struct RealIndex {
     cache: MetadataCache,
     search: SearchIndex,
     ignore: AppConfig,
+    pending: Option<startup::Pending>,
+    failed: bool,
 }
 
 impl RealIndex {
@@ -614,6 +631,8 @@ impl RealIndex {
             cache,
             search,
             ignore: AppConfig::default(),
+            pending: None,
+            failed: false,
         })
     }
 
@@ -653,17 +672,44 @@ impl LinkResolver for RealIndex {
 }
 
 impl IndexBackend for RealIndex {
+    fn indexing(&self) -> bool {
+        self.pending.is_some()
+    }
+    fn poll_index(&mut self, vault: &dyn VaultRead) -> Option<Result<()>> {
+        self.finish(vault)
+    }
+    fn require_complete(&self) -> Result<()> {
+        if self.indexing() {
+            Err(Error::Other("Wait for indexing to finish".into()))
+        } else if self.failed {
+            Err(Error::Other(
+                "Incomplete index. Reload the vault before renaming.".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn indexed_source(&self, path: &NotePath) -> Option<&str> {
+        self.search.source(path)
+    }
     fn files(&self) -> Vec<NotePath> {
         self.cache.files()
     }
     fn get(&self, path: &NotePath) -> Option<&ParsedNote> {
+        if (self.indexing() || self.failed) && !self.search.contains(path) {
+            return None;
+        }
         self.cache.get(path)
     }
     fn backlinks(&self, path: &NotePath) -> Vec<Backlink> {
         self.cache.backlinks(path)
     }
-    fn unlinked_mentions(&self, vault: &dyn VaultRead, path: &NotePath) -> Vec<NotePath> {
-        self.cache.unlinked_mentions(vault, path)
+    fn unlinked_mentions(&self, _vault: &dyn VaultRead, path: &NotePath) -> Vec<NotePath> {
+        self.cache
+            .indexed_mentions(&self.search, path)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
     }
     fn outgoing(&self, path: &NotePath) -> Vec<ResolvedLink> {
         self.cache.outgoing(path)
@@ -700,22 +746,30 @@ impl IndexBackend for RealIndex {
         self.cache.link_text_for(target, from)
     }
     fn update_file(&mut self, vault: &dyn VaultRead, path: &NotePath) {
-        let _ = self.cache.update_file(vault, path);
         if path.is_markdown()
             && let Ok(src) = vault.read_to_string(path)
         {
-            self.search.update(path, &src);
+            self.update_from_source(path, &src);
+        } else if !vault.exists(path) {
+            self.remove_file(path);
+        } else if !path.is_markdown() {
+            self.touch(path);
+            self.cache.insert_file(path.clone());
         }
     }
     fn update_from_source(&mut self, path: &NotePath, source: &str) {
+        self.touch(path);
         self.cache.update_from_source(path, source);
         self.search.update(path, source);
     }
     fn remove_file(&mut self, path: &NotePath) {
+        self.touch(path);
         self.cache.remove_file(path);
         self.search.remove(path);
     }
     fn rename_file(&mut self, from: &NotePath, to: &NotePath) {
+        self.touch(from);
+        self.touch(to);
         self.cache.rename_file(from, to);
         self.search.rename(from, to);
     }
@@ -751,6 +805,7 @@ impl IndexBackend for RealIndex {
         from: &NotePath,
         to: &NotePath,
     ) -> Result<Vec<NotePath>> {
+        self.require_complete()?;
         let changed = oxi_index::rename_with_links(vault, &mut self.cache, from, to)?;
         self.search.rename(from, to);
         for p in &changed {
@@ -766,6 +821,7 @@ impl IndexBackend for RealIndex {
         from: &str,
         to: &str,
     ) -> Result<Vec<NotePath>> {
+        self.require_complete()?;
         let prefix = format!("{from}/");
         let moved: Vec<NotePath> = self
             .cache

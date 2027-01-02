@@ -145,6 +145,23 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: releases
+          persist-credentials: false
+      - name: Read version changelog
+        id: changelog
+        run: |
+          file="releases/$TAG.md"
+          if [[ -f "$file" ]]; then
+            delimiter=$(cat /proc/sys/kernel/random/uuid)
+            {
+              echo "notes<<$delimiter"
+              cat "$file"
+              echo
+              echo "$delimiter"
+            } >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -160,6 +177,8 @@ jobs:
           prerelease: ${{ contains(env.TAG, '-') }}
           generate_release_notes: true
           body: |
+            ${{ steps.changelog.outputs.notes }}
+
             ## Installation
 
             Téléchargez l'archive de votre système ci-dessous et décompressez-la.
